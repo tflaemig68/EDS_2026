@@ -41,6 +41,9 @@
 
 /* ----------- Debug toggle: 1 = TFT debug prints, 0 = production ----------- */
 #define BALA_DEBUG  0		// Switch for frequent TFT prints
+#define StepTaskINT 1		// 1 Timerupdate per Interrupt
+							// 2 trigger balancer SysTick Timer Interrupt for trigger
+
 
 
 bool timerTrigger = false;
@@ -55,7 +58,7 @@ static TOFSensor_t TOF1;    //!< TOF instance (VL53L0X)
 static Stepper_t   StepL;   //!< Left  stepper (AMIS-30543)
 static Stepper_t   StepR;   //!< Right stepper (AMIS-30543)
 static analogCh_t  adChn;   //!< Battery-voltage ADC channel
-static Balancer_t  bala;    //!< Central Balancer aggregate
+static Balancer_t  BALA;    //!< Central Balancer aggregate
 
 /* ============================================================================
  *  Constants for CheckAndInitI2cSlaves()
@@ -79,10 +82,6 @@ static uint16_t TOF_DISTANCE_1  = 10;	//!< initial measuredRange [mm]
 /* ============================================================================
  *  Initialisation of I2C devices
  * ==========================================================================*/
-static int  CheckAndInitI2cSlaves(uint8_t *DevMask,
-                                  Stepper_t *pStepL, Stepper_t *pStepR,
-                                  MPU6050_t *pMPU1, TOFSensor_t *pTOF1);
-
 /**
  * @fn		    CheckAndInitI2cSlaves
  *
@@ -282,6 +281,37 @@ static int CheckAndInitI2cSlaves(uint8_t *DevMask,
     return (CycleRun);
 }
 
+#if StepTaskINT > 0
+// Time-Base Routine - interupt triggered by SystTick
+void SysTick_UserHandler(void)
+{
+	//update TimerValues
+	if (BALA.StepTaskTick > 0)  --BALA.StepTaskTick ;
+	if (ST7735_Timer > 0 ) --ST7735_Timer ;
+	if (BALA.DispTaskTick > 0 ) --BALA.DispTaskTick;
+	if (BALA.DistCtrlTaskTick > 0) --BALA.DistCtrlTaskTick;
+
+#if StepTaskINT == 2
+	if (CountStepTask
+	switch (BALA.TaskMode)
+	{
+		case M_Bala:
+		case M_DistCtrl:
+		{
+			/* Inner loop runs at every StepTask tick; outer loop
+			 * runs only when its own timer expires. This is the
+			 * cascade implementation for distance control. */
+			bala.updatePitch(&BALA);
+		}
+		break;
+		default:
+		{
+		}
+	}
+#endif  // StepTaskINT == 2
+}
+
+#endif
 
 /* ============================================================================
  *  Begin of the main routine
@@ -349,20 +379,20 @@ int main(void)
     initRotaryPushButton(&PuBio_bala);
 
     /* Build Balancer object */
-    BalancerCreate(&bala, &MPU1, &TOF1, &StepL, &StepR, &adChn);
+    BalancerCreate(&BALA, &MPU1, &TOF1, &StepL, &StepR, &adChn);
 
     /* Timer list */
     uint32_t *timerList[] = {
-        &bala.StepTaskTimer,
+        &BALA.StepTaskTick,
         &ST7735_Timer,
-        &bala.DispTaskTimer,
-        &bala.DistCtrlTaskTimer
+        &BALA.DispTaskTick,
+        &BALA.DistCtrlTaskTick
     };
-    size_t arraySize = sizeof(timerList) / sizeof(timerList[0]);
 
-    systickSetMillis(&bala.StepTaskTimer,     StepTaskTime[M_InitBat]);
-    systickSetMillis(&bala.DispTaskTimer,      700UL);
-    systickSetMillis(&bala.DistCtrlTaskTimer, DistCtrlTaskTimeMs);
+    size_t arraySize = sizeof(timerList) / sizeof(timerList[0]);
+    systickSetTicktime(&BALA.StepTaskTick,      bala.StepTaskTick);
+    systickSetTicktime(&BALA.DispTaskTick,      bala.DispTaskTick);
+    systickSetTicktime(&BALA.DistCtrlTaskTick,  bala.DistCtrlTaskTick);
 
     setLED(RED_off);
     tftPrintColor((char *)"I2C Scanner running", 0, 0, tft_MAGENTA);
@@ -370,27 +400,27 @@ int main(void)
     /* ============================== MAIN LOOP ============================== */
     while (1)
     {
+#if StepTaskINT != 1
         if (timerTrigger)
         {
             systickUpdateTimerList((uint32_t *)timerList, arraySize);
         }
-
-        bala.paramEdit(&bala);
+#endif
+        bala.paramEdit(&BALA);
 
         /* ---------------------- StepTask ---------------------- */
-        if (isSystickExpired(bala.StepTaskTimer))
+        if (isSystickExpired(BALA.StepTaskTick))
         {
-            systickSetTicktime(&bala.StepTaskTimer,
-                               StepTaskTime[bala.TaskMode]);
-
-            switch (bala.TaskMode)
+            //systickSetTicktime(&BALA.StepTaskTick, StepTaskTickS[BALA.TaskMode]);
+            systickSetTicktime(&BALA.StepTaskTick, bala.StepTaskTick);
+            switch (BALA.TaskMode)
             {
                 case M_InitBat:
                 {
                     BatStatus = getBatVolt(&adChn);
                     if (BatStatus == okBat) { setLED(GREEN); }
                     else                    { setLED(RED);    }
-                    bala.TaskMode = M_CheckI2cSlaves;
+                    BALA.TaskMode = M_CheckI2cSlaves;
                 }
                 break;
 
@@ -399,20 +429,20 @@ int main(void)
                     setLED(MAGENTA);
 
                     I2cCheckResult = CheckAndInitI2cSlaves(
-                        &bala.devMask,
-                        bala.pStepL, bala.pStepR,
-                        bala.pIMU, bala.pTOF);
+                        &BALA.devMask,
+                        BALA.pStepL, BALA.pStepR,
+                        BALA.pIMU, BALA.pTOF);
 
                     /* All three required devices present: balance */
                     if ((I2cCheckResult == 0) &&
-                        (bala.devMask & DevMPU1) &&
-                        (bala.devMask & DevStepL) &&
-                        (bala.devMask & DevStepR))
+                        (BALA.devMask & DevMPU1) &&
+                        (BALA.devMask & DevStepL) &&
+                        (BALA.devMask & DevStepR))
                     {
-                        bala.stepLenable = true;
-                        bala.stepRenable = true;
-                        bala.TaskMode    = M_DistCtrl;			// Change default task mode here
-                        bala.RunInit     = true;
+                        BALA.stepLenable = true;
+                        BALA.stepRenable = true;
+                        BALA.TaskMode    = M_DistCtrl;			// Change default task mode here
+                        BALA.RunInit     = true;
                         setLED(GREEN);
 #if BALA_DEBUG
                         tftPrintColor((char *)"-> M_DistCtrl     ", 0, 0, tft_GREEN);
@@ -421,17 +451,17 @@ int main(void)
                     }
 
                     /* Fallback: only TOF */
-                    if ((I2cCheckResult == 0) && (bala.devMask & DevTOF1))
+                    if ((I2cCheckResult == 0) && (BALA.devMask & DevTOF1))
                     {
-                        bala.TaskMode = M_DispTofData;
+                        BALA.TaskMode = M_DispTofData;
                         setLED(BLUE);
                         break;
                     }
 
                     /* Fallback: only MPU */
-                    if ((I2cCheckResult == 0) && (bala.devMask & DevMPU1))
+                    if ((I2cCheckResult == 0) && (BALA.devMask & DevMPU1))
                     {
-                        bala.TaskMode = M_DispMpuData;
+                        BALA.TaskMode = M_DispMpuData;
                         setLED(GREEN);
                         break;
                     }
@@ -440,21 +470,21 @@ int main(void)
 
                 case M_DispMpuData:
                 {
-                    bala.DispAlphaNumMPU(&bala);
+                    bala.DispAlphaNumMPU(&BALA);
                 }
                 break;
 
                 case M_DispTofData:
                 {
                     setLED(WHITE);
-                    bala.updateDisplay(&bala);
+                    bala.updateDisplay(&BALA);
                     setLED(BLUE);
                 }
                 break;
 
                 case M_Bala:
                 {
-                    bala.updatePitch(&bala);
+                   // bala.updatePitch(&BALA);
 
 #if BALA_DEBUG
                     /* Show MPU config + live pitch every ~700ms */
@@ -467,20 +497,20 @@ int main(void)
 
                             /* RPY must be 2,3,-1 for correct mounting */
                             sprintf(d, "RPY:%d,%d,%d   ",
-                                    bala.pIMU->RPY[0],
-                                    bala.pIMU->RPY[1],
-                                    bala.pIMU->RPY[2]);
+                                    BALA.pIMU->RPY[0],
+                                    BALA.pIMU->RPY[1],
+                                    BALA.pIMU->RPY[2]);
                             tftPrintColor(d, 0, 20, tft_CYAN);
 
                             /* pitch must react to tilt, pitchFilt must be 0.98 */
                             sprintf(d, "P:%+6.3f pF:%.2f",
-                                    bala.pIMU->pitch,
-                                    bala.pIMU->pitchFilt);
+                                    BALA.pIMU->pitch,
+                                    BALA.pIMU->pitchFilt);
                             tftPrintColor(d, 0, 30, tft_CYAN);
 
                             sprintf(d, "tb:%.4f LP:%.2f",
-                                    bala.pIMU->timebase,
-                                    bala.pIMU->swLowPassFilt);
+                                    BALA.pIMU->timebase,
+                                    BALA.pIMU->swLowPassFilt);
                             tftPrintColor(d, 0, 40, tft_CYAN);
 
                             dbgCnt = 0;
@@ -489,19 +519,39 @@ int main(void)
 #endif
                 }
                 break;
-
+                case M_IDLE:
+                {
+                	bala.updatePitch(&BALA);
+				    if (isSystickExpired(bala.DistCtrlTaskTick))
+					{
+						systickSetTicktime(&BALA.DistCtrlTaskTick, bala.DistCtrlTaskTick);
+						TOF_read_distance_task(BALA.pTOF);  // Measured TOF Value update
+					}
+					if (BALA.TaskMode != M_IDLE)
+					{
+						bala.updateDisplay(&BALA);
+					}
+                }
+                break;
                 case M_DistCtrl:
                 {
                 	/* Inner loop runs at every StepTask tick; outer loop
                 	 * runs only when its own timer expires. This is the
                 	 * cascade implementation for distance control. */
-                    bala.updatePitch(&bala);
-
-                    if (isSystickExpired(bala.DistCtrlTaskTimer))
+#if StepTaskINT < 2
+                    bala.updatePitch(&BALA);
+#endif
+                    if (isSystickExpired(bala.DistCtrlTaskTick))
                     {
-                    	systickSetTicktime(&bala.DistCtrlTaskTimer, DistCtrlTaskTimeMs);
-                        bala.updateDist(&bala);
-                    }
+                    	systickSetTicktime(&BALA.DistCtrlTaskTick, bala.DistCtrlTaskTick);
+                    	//TOF_read_distance_task(BALA.pTOF);   // Measured TOF Value update
+                    	bala.updateDist(&BALA);
+                     }
+                    if (BALA.TaskMode != M_DistCtrl)
+					{
+						bala.updateDisplay(&BALA);
+					}
+
                 }
                 break;
 
@@ -509,28 +559,26 @@ int main(void)
                 case M_3DGinit:
                 default:
                 {
-                    bala.TaskMode = M_InitBat;
-                    bala.RunInit  = true;
+                    BALA.TaskMode = M_InitBat;
+                    BALA.RunInit  = true;
                 }
                 break;
             }
         } /* end StepTask */
 
-        /* ---------------------- DispTask (700 ms) ---------------------- */
-        if (isSystickExpired(bala.DispTaskTimer))
+        /* ---------------------- DispTask (ca 500 ms) ---------------------- */
+        if (isSystickExpired(BALA.DispTaskTick))
         {
-            systickSetTicktime(&bala.DispTaskTimer, 700UL);
+            systickSetTicktime(&BALA.DispTaskTick, bala.DispTaskTick);
             /* In M_DistCtrl, only update the display when balancer robot is nearly upright.
              * When updating the display during active tilting (to generate translation acceleration/velocity),
              * the SPI write delays the pitch control and therefore lead to instability/falling.
              */
-            if (bala.TaskMode == M_DistCtrl) {
-            	if (fabs(bala.pIMU->pitch) < 0.0175f) { 	// abs(pitch) < 1°: safe to write display
-            		bala.updateDisplay(&bala);
-            	}
-            } else {
-            	bala.updateDisplay(&bala);
+            if (BALA.TaskMode == M_IDLE)
+            {
+            	bala.updateDisplay(&BALA);
             }
+            bala.Scope(&BALA);
         }
 
     }

@@ -1,10 +1,14 @@
+#ifndef BALO_BALANCER_T_H_
+#define BALO_BALANCER_T_H_
 /**
  ******************************************************************************
  * @file         balancer_t.h
  * @author       Luis Brunn <https://github.com/LuBru70>
+ * @date         March 2026
+ * @author		 Prof Flaemig <https://github.com/tflaemig68/>
+ * @date         Aug 2026
  * @brief        Header of the Balancer_t aggregate.
- *
- * @details      Defines the central Balancer_t type, including hardware-object
+ * * @details      Defines the central Balancer_t type, including hardware-object
  *               pointers, control objects, operating state, editable parameters,
  *               SysTick timers, and method pointers. It also declares the
  *               TaskModus and ParamIdx enumerations, the external Balancer
@@ -25,14 +29,13 @@
  * - Addition of the cascaded distance-control mode M_DistCtrl on top of the
  *   existing pitch-control inner loop.
  *
- * @date         March 2026
+ *
  ******************************************************************************
  * @attention This software is licensed based on CC BY-NC-SA 4.0
  ******************************************************************************
  */
 
-#ifndef BALO_BALANCER_T_H_
-#define BALO_BALANCER_T_H_
+#define SW_Version "DHBW Bala-V2.1"
 
 /* ----------- Standard and project includes ----------- */
 /**
@@ -67,19 +70,14 @@
 #define DevTOF1   0x08   //!< VL53L0X TOF sensor detected on I2C
 /** @} */
 
-/* ============================================================================
- *  Cycle-time tables (declaration here, definition in balancer_t.c)
- * ==========================================================================*/
-
 /**
- * @brief    StepTask cycle time table indexed by TaskModus.
- * @details  Defined in balancer_t.c and read by main.c when reloading
- *           the StepTaskTimer. The named period constants used to
- *           initialise this table are local to balancer_t.c.
+ * @name    Sample-time constants in seconds (used by PID.init)
+ * @{
  */
-extern uint32_t StepTaskTime[];
+#define TA_INNER ((float)bala.StepTaskTick   * 1e-3f)   //!< 0.007 s
+#define TA_OUTER ((float)bala.DistCtrlTaskTick*1e-3f)  //!< 0.049 s
+/** @} */
 
-extern uint32_t DistCtrlTaskTimeMs;	//!< Outer (distance) control loop sample time in ms.
 
 /* ============================================================================
  *  Task-Mode enumeration
@@ -101,7 +99,8 @@ typedef enum
     M_StepFollowPitch,  //!< Open-loop: stepper follows pitch (4)
     M_3DGinit,          //!< Reserved / 3D-gyro init placeholder (5)
     M_Bala,             //!< Pitch closed-loop balancing (6)
-    M_DistCtrl          //!< NEW cascaded distance control mode (7)
+    M_DistCtrl,         //!< NEW cascaded distance control mode (7)
+	M_IDLE				// pitch is out of control Balancer set tio IDLE
 } TaskModus;
 
 /* ============================================================================
@@ -175,7 +174,7 @@ typedef struct Balancer Balancer_t;
  *          BalancerCreate() copies it into the user-supplied Balancer_t,
  *          then overwrites the HW pointers and calls init().
  *
- *          Lifetime: a single static Balancer_t named "bala" lives in
+ *          Lifetime: a single static Balancer_t named "BALA" lives in
  *          main.c.
  */
 struct Balancer {
@@ -224,25 +223,27 @@ struct Balancer {
 	uint8_t  motionVar;
 	int16_t  posMotL;
 	int16_t  posMotR;
-
-
 	TaskModus TaskMode;		//!< Current top-level task mode
 	uint8_t devMask;		//!< Bit field of detected I2C devices
 	bool RunInit;
+	int16_t DispInit;
 
 	/* ---------- Params ---------- */
 	float ParamValue[PARAM_COUNT];	//!< values, edited via rotary encoder
 
 	/* ---------- SysTick timers ---------- */
-	uint32_t StepTaskTimer;			//!< Inner state machine / inner control loop
-	uint32_t DispTaskTimer;			//!< Display refresh tick
-	uint32_t DistCtrlTaskTimer; 	//!< Outer (distance) control loop tick
+	uint32_t StepTaskTimeMS;		//!< Inner state machine / inner control loop  Interrupt Trigger
+	uint32_t StepTaskTick;			//!< Inner state machine / inner control loop  SW Interupt
+	uint32_t DispTaskTick;			//!< Display refresh tick
+	uint32_t DistCtrlTaskTick; 		//!< Outer (distance) control loop tick
 
 	/* ---------- Methods ---------- */
 	void (*init) (Balancer_t *b);			//!< Reset state + load defaults
+	void (*checkPitch) (Balancer_t *b);		//!< Inner balance loop task
     void (*updatePitch) (Balancer_t *b);	//!< Inner balance loop task
     void (*updateDist) (Balancer_t *b);		//!< Outer distance loop task
     void (*updateDisplay)(Balancer_t *b);	//!< Refresh TFT data area
+    void (*Scope) (Balancer_t *b);			//!< Display 2 Channel Scope
     void (*paramEdit) (Balancer_t *b);		//!< Use rotary encoder
     void (*DispAlphaNumMPU)(Balancer_t *b); //!< IMU display
 
@@ -253,7 +254,7 @@ struct Balancer {
  * @details Defined in balancer_t.c. Copied into every user-supplied
  *          Balancer_t by BalancerCreate() to wire up the method table.
  */
-extern const Balancer_t Balancer;
+extern const Balancer_t bala;
 
 
 /**

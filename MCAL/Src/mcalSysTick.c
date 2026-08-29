@@ -15,8 +15,11 @@
  * @brief       mcalSysTick.c is part of the MCAL library for STM32F4xx.
  * @author      Dipl.-Ing. Ralf Jesse (embedded@ralf-jesse.de)
  * @date        Nov. 12, 2020
- *
- * @version     0.2
+ * @brief       mcalSysTick.c is part of the MCAL library for STM32F4xx.
+ * @brief		added SysTick_UserHandler() with __attribute__((weak))
+ * @author		Prof Flaemig <https://github.com/tflaemig68/>
+ * @date		Aug 2026
+ * @version     1.0
  * @copyright   GNU Public License Version 3 (GPLv3)
  *
  * This program is free software: you can redistribute it and/or modify
@@ -152,12 +155,21 @@ bool isSystickExpired(uint32_t timer)
  * Interrupt service handler (ISR) for the SysTick timer
  *
  * @note
- * It is very important to provide a globally defined boolean variable with exactly the name <b>timerTrigger</b>. A very good place
- * for the introduction of this variable is the file <b>main.c</b> of your personal project.
+ * It is very important to provide a globally defined boolean variable with exactly the name <b>timerTrigger</b>. 
+ * A very good place for the introduction of this variable is the file <b>main.c</b> of your personal project.
+ * the SysTick_UserHandler() can be used in the main routine for interupted triggered code based on systick
  */
+ __attribute__((weak))
+void SysTick_UserHandler(void)
+{
+    // default: do nothing
+}
+ 
+ 
 void SysTick_Handler(void)
 {
 	timerTrigger = true;
+	SysTick_UserHandler();
 }
 
 /**

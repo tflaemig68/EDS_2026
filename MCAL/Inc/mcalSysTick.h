@@ -4,6 +4,11 @@
  *  Created on: Apr 13, 2020
  *      Author: Ralf Jesse
  *       Email: embedded@ralf-jesse.de
+ * @brief		added SysTick_UserHandler() with __attribute__((weak))
+ * @author		Prof Flaemig <https://github.com/tflaemig68/>
+ * @date		Aug 2026
+ * @version     1.0
+ *
  */
 
 #ifndef MCALSYSTICK_H_
@@ -47,6 +52,7 @@ extern void systickSetMicros(uint32_t *timer, uint32_t micros_x_10);
 extern void systickSetTicktime(uint32_t *timer, uint32_t ticktime);
 extern bool isSystickExpired(uint32_t timer);
 extern void SysTick_Handler(void);
+
 extern void systickUpdateTimer(uint32_t *timer);
 extern void systickUpdateTimerList(uint32_t *list, uint8_t arraySize);
 extern void systickDelay(uint32_t *timer, uint32_t delay);

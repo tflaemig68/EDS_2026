@@ -15,7 +15,7 @@
  * @brief       mcalI2C.c is part of the MCAL library for STM32F4xx.
  * @author      Dipl.-Ing. Ralf Jesse (embedded@ralf-jesse.de)
  * @date        Nov. 12, 2020
- * @updated		by Prof Flaemig 2025-07-10
+ *
  *
  * I2C-Address used only with 7Bit Format
  * @version     0.3
@@ -368,8 +368,8 @@ I2C_RETURN_CODE_t i2cSendByteToSlaveReg(I2C_TypeDef *i2c, uint8_t saddr, uint8_t
 I2C_RETURN_CODE_t i2cBurstWrite(I2C_TypeDef *i2c, uint8_t saddr, uint8_t *data, uint8_t len)
 {
     uint8_t numBytes = 0;
-
     I2C_WAIT_BUSY(i2c);                 // Check whether the I2C bus is busy
+
     I2C_RESET_POS(i2c);                 // May only be active in 16-bit mode
     __i2c_start(i2c);					 // send start condition
 

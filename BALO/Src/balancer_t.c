@@ -2,8 +2,13 @@
  ******************************************************************************
  * @file         balancer_t.c
  * @author       Luis Brunn <https://github.com/LuBru70>
- * @brief        Implementation of the Balancer_t aggregate object.
  * @date         March 2026
+ * @author		 Prof Flaemig <https://github.com/tflaemig68/>
+ * @date         Aug 2026
+ * @brief        Implementation of the Balancer_t aggregate object.
+ *
+ *
+ *
  ******************************************************************************
  *
  * @details
@@ -66,6 +71,8 @@
  ******************************************************************************
  */
 
+
+
 /* ----------- Includes ----------- */
 #include <stdio.h>
 #include "balancer_t.h"
@@ -75,37 +82,64 @@
 #include <ST7735.h>
 #include <RotaryPushButton.h>
 #include <adcBAT.h>
+#include <graphics.h>
 #include "i2cDevices.h"
 
+
 /* ============================================================================
- *  Timing configuration
+ *  PUBLIC PROTOTYPE INSTANCE - wires the static methods into the method table
  * ==========================================================================*/
 
 /**
- * @name    Task-cycle times (compile-time constants, file-private)
- * @{
+ * @brief   Const "prototype" Balancer with method pointers.
+ * @details NOT static -> visible outside this .c file. BalancerCreate()
+ *          dereferences this object and copies it into the user-supplied
+ *          Balancer_t to wire up methods (prototype-copy,
+ *          resembling to the one used by PIDContr_t in regler.c).
  */
-#define StepTaskTimeSet 7UL			//!< Inner state machine [ms] (communication to stepper takes <1ms; chosen StepTaskTime = 7ms)
-#define DistCtrlTaskTimeSet 49UL	//!< Outer (distance) loop [ms] (currently 7x inner StepTaskTime)
-#define DispTaskTimeSet 700UL		//!< Display refresh [ms]
-/** @} */
 
-/**
- * @name    Sample-time constants in seconds (used by PID.init)
- * @{
- */
-#define TA_INNER ((float)StepTaskTimeSet    * 1e-3f)   //!< 0.007 s
-#define TA_OUTER ((float)DistCtrlTaskTimeSet * 1e-3f)  //!< 0.049 s
-/** @} */
+void BalancerCreate(Balancer_t *b, MPU6050_t *imu, TOFSensor_t *tof, Stepper_t *stepL, Stepper_t *stepR, analogCh_t *bat);
+static void BalancerInit(Balancer_t *b);
+static void applyParams(Balancer_t *b);
+static void BalancerUpdatePitch(Balancer_t *b);
+static void BalancerUpdateDist(Balancer_t *b);
+static void BalancerUpdateDisplay(Balancer_t *b);
+static void BalancerDispScope(Balancer_t *b);
 
-uint32_t DistCtrlTaskTimeMs = DistCtrlTaskTimeSet;
+static void BalancerDispAlphaNumMPU(Balancer_t *b);
+static void BalancerParamEdit(Balancer_t *b);
 
-uint32_t StepTaskTime[] = {
-  50UL, 50UL, 100UL, 50UL,
-  StepTaskTimeSet,
-  StepTaskTimeSet,
-  StepTaskTimeSet,
-  StepTaskTimeSet
+
+const Balancer_t bala = {
+	.StepTaskTick	    = 7UL,		//!< Inner state machine [ms] (communication to stepper takes <1ms; chosen StepTaskTime = 7ms)
+	.DistCtrlTaskTick   = 49UL,     //!< Outer (distance) loop 50[ms] (currently 7x inner StepTaskTime)
+	.DispTaskTick	 	= 490UL,	//!< Display refresh  600 [ms]
+    .init          		= BalancerInit,
+    .updatePitch   		= BalancerUpdatePitch,
+    .updateDist    		= BalancerUpdateDist,
+	.updateDisplay 		= BalancerUpdateDisplay,
+	.Scope				= BalancerDispScope,
+	.DispAlphaNumMPU 	= BalancerDispAlphaNumMPU,
+	.paramEdit     		= BalancerParamEdit,
+};
+
+#define _OSZIScale 0.8 // Scale of Scope Size - 0.8 two Head lines as free space
+#define ScopeActive  0b0010
+#define DispActive 	 0b0001
+
+static struct ScopeFrame Scope_Demo;	// Instance for Demo Scope
+
+//uint32_t DistCtrlTaskTick = DistCtrlTaskTick_set;
+
+uint32_t StepTaskTickS[] = {
+  50UL,
+  50UL,
+  150UL,
+  50UL,
+  bala.StepTaskTick,
+  bala.StepTaskTick,
+  bala.StepTaskTick,
+  bala.StepTaskTick  		// Mode IDLE
 };									//!< StepTask cycle-time table (same order as TaskModus).
 
 /* ----------- Stepper motors position conversion ----------- */
@@ -132,7 +166,7 @@ static const int16_t rad2step = 520;
 
 /* ----------- Fall detection ----------- */
 #define PITCH_FALL_RAD 0.35f  		//!< |pitch| > this: robot fallen
-#define PITCH_ACTIVE 0.05f  		//!< |pitch| < this: balanced
+#define PITCH_ACTIVE 0.02f  		//!< |pitch| < this: balanced
 
 
 /* ============================================================================
@@ -164,7 +198,7 @@ static const float defaultParam[PARAM_COUNT] = {
 		0.05f,   	// a_dKD PID_dist derivative gain
 		150.0f,  	// a_dSP distance setpoint [mm]
 		0.2f,      	// a_dLPF MeanVal weight for TOF low-pass
-		10.0f,		// a_distBlind: fallback distance [mm] used when TOF is invalid
+		6.0f,		// a_distBlind: fallback distance [mm] used when TOF is invalid
 		0.50f,      // a_vKP
 		0.00f,      // a_vKI
 		0.00f,      // a_vKD
@@ -286,6 +320,7 @@ static void BalancerInit(Balancer_t *b) {
 	b->TaskMode          = M_InitBat;
 	b->devMask           = 0;
 	b->RunInit           = true;
+	b->DispInit			 = 0;
 	b->activeMove        = false;
 	b->resetStepL        = true;
 	b->resetStepR        = true;
@@ -314,9 +349,46 @@ static void BalancerInit(Balancer_t *b) {
 	b->routeNum          = (uint8_t)b->ParamValue[a_Cour];
 	b->routeStep         = 0;
 	b->motionVar         = 0;
-	b->StepTaskTimer     = 0UL;
-	b->DispTaskTimer     = 0UL;
-	b->DistCtrlTaskTimer = 0UL;
+	b->StepTaskTick     = bala.StepTaskTick;
+	b->DispTaskTick     = bala.DispTaskTick;
+	b->DistCtrlTaskTick = bala.DistCtrlTaskTick;
+}
+
+/* ============================================================================
+ *  PUBLIC CONSTRUCTOR
+ * ==========================================================================*/
+
+/**
+ * @fn		    BalancerCreate
+ *
+ * @brief       Construct a Balancer_t from a set of HW pointers.
+ *
+ * @details     Performs the OOP C construction sequence:
+ *              copies the const Balancer prototype into *b,
+ *              stores the hardware-object pointers, then calls
+ *              Balancer.init(b) to configure ParamValue[] and reset
+ *              every operating field.
+ *
+ * @param[in]  	b      Pointer to a Balancer_t.
+ * @param[in]   imu    Pointer to MPU6050 object.
+ * @param[in]   tof    Pointer to TOF sensor object.
+ * @param[in]   stepL  Pointer to LEFT stepper object.
+ * @param[in]   stepR  Pointer to RIGHT stepper object.
+ * @param[in]   bat    Pointer to battery ADC channel object.
+ *
+ * @returns     ---
+ */
+void BalancerCreate(Balancer_t *b,
+                     MPU6050_t *imu, TOFSensor_t *tof,
+                     Stepper_t *stepL, Stepper_t *stepR,
+                     analogCh_t *bat) {
+    *b = bala;          // Copy vtable
+    b->pIMU   = imu;		// Connect HW pointers
+    b->pTOF   = tof;
+    b->pStepL = stepL;
+    b->pStepR = stepR;
+    b->pBatADC= bat;
+    bala.init(b);		// Call BalancerInit() -> fill params and states
 }
 
 /* ---------- Display helpers (moved from main.c into balancer_t) ---------- */
@@ -345,10 +417,29 @@ static void dispMPUBat(MPU6050_t *pMPU1, analogCh_t *pADChn)
     if (batStatus == halfBat)       { tftSetColor(tft_BLACK, tft_YELLOW); }
     else                            { tftSetColor(tft_WHITE, tft_RED);    }
     if (batStatus == okBat)         { tftSetColor(tft_GREEN, tft_BLACK);  }
-
     sprintf(strT, "T:%+3.1f Bat:%3.1fV", temp, pADChn->BatVolt);
     tftPrint((char *)strT, 10, 110, 0);
 }
+
+
+
+static void BalancerDispScope(Balancer_t *b)
+{
+	float AlphaBeta[2];
+	if ((b->DispInit & ScopeActive) == 0)
+	{
+		Scope.init(&Scope_Demo, _TFTX-Scope.TimeX*_OSZIScale ,_TFTY-Scope.AmpY*_OSZIScale, Scope.AmpY*_OSZIScale, Scope.TimeX*_OSZIScale, Scope.ColBG, Scope.ColA, Scope.ColB);
+		b->DispInit |= ScopeActive;
+	}
+	if ((b->devMask & DevTOF1) != 0)
+	{
+		AlphaBeta[0] = -2*(b->pIMU-> pitch) ;
+
+		AlphaBeta[1] = 1- (float)(b->pTOF->distanceFromTOF)/500; // 1-(b->prevDist)/100 ;
+		Scope.run(&Scope_Demo, AlphaBeta);
+	}
+}
+
 
 /**
  * @fn		    BalancerDispAlphaNumMPU
@@ -383,25 +474,86 @@ static void BalancerDispAlphaNumMPU(Balancer_t *b)
  */
 static void visualisationTOF(TOFSensor_t *TOFSENS)
 {
-    char buffer[8];
+    char buffer[4];
+    const uint16_t distance_min = 25;
     static uint16_t oldDistance = TOF_VL53L0X_OUT_OF_RANGE;
 
     if (TOFSENS->distanceFromTOF != TOF_VL53L0X_OUT_OF_RANGE)
     {
-        if (oldDistance == TOF_VL53L0X_OUT_OF_RANGE)
-        	tftPrint((char *)"cm ", 24, 94, 0);
-        if ((int16_t)fabs((float)TOFSENS->distanceFromTOF - (float)oldDistance) > 10)
-        {
-            sprintf(buffer, "%02d", TOFSENS->distanceFromTOF / 10);
-            tftPrint(buffer, 0, 94, 0);
-        }
+		if (TOFSENS->distanceFromTOF < distance_min)
+		{
+			tftSetColor(tft_BLACK, tft_YELLOW);
+			tftPrint((char *)">K ", 0, 94, 0);
+		}
+    	else
+    	{
+			if 	((int16_t)fabs((float)TOFSENS->distanceFromTOF - (float)oldDistance) > 3)
+			{
+				sprintf(buffer, "%03d", TOFSENS->distanceFromTOF);
+				tftSetColor(tft_BLACK, tft_GREEN);
+				tftPrint(buffer, 0, 94, 0);
+			}
+    	}
     }
     else
     {
-        tftPrint((char *)"out of range", 0, 94, 0);
+    	tftSetColor(tft_BLACK, tft_YELLOW);
+    	tftPrint((char *)">?|", 0, 94, 0);
     }
     oldDistance = TOFSENS->distanceFromTOF;
 }
+/**
+ * @fn		    BalancerUpdateDisplay
+ *
+ * @brief       Refresh the data area of the TFT.
+ *
+ * @details     Two responsibilities:
+ *              1. If TOF was detected (devMask DevTOF1) and a fresh
+ *                 sample is ready, call @ref visualisationTOF().
+ *              2. In passive / diagnostic modes (and in M_Bala when not
+ *                 actively moving) call @ref dispMPUBat(). Skipping it during active balancing
+ *                 prevents the SPI display refresh (and the embedded I2C
+ *                 mpuGetTemp call).
+ *                 In M_DistCtrl, BalancerUpdateDisplay() itself is only called when |pitch| < 1°
+ *                 (gated in main.c's DispTask).
+ *
+ * @param[in]   b   Pointer to the Balancer_t object.
+ *
+ * @returns     ---
+ */
+static void BalancerUpdateDisplay(Balancer_t *b) {
+	char strT[6];
+
+	if ((b->DispInit & DispActive) == 0)
+	{
+		tftSetRotation(LANDSCAPE_FLIP);
+		tftFillScreen(tft_BLACK);
+		tftSetColor(tft_RED, tft_WHITE);
+		tftPrint(SW_Version, 0, 0, 0);
+		tftSetColor(tft_GREEN, tft_BLACK);
+		dispMPUBat(b->pIMU, b->pBatADC);
+		b->DispInit |= DispActive;
+		//tftPrintColor((char *)strT, 0 , 14, tft_GREEN);
+	}
+
+
+	/* TOF distance visualisation (reference lines 748–755) */
+	if ((b->devMask & DevTOF1) != 0)
+	{
+		//TOF_read_distance_task(b->pTOF);
+		visualisationTOF(b->pTOF);
+	}
+	/* Battery + temperature (reference lines 834–841)
+	 * Show in diagnostic modes and in M_Bala when not actively moving */
+
+		dispMPUBat(b->pIMU, b->pBatADC);
+		tftSetColor(tft_RED, tft_WHITE);
+	    sprintf(strT, "[%1d]", b->TaskMode);
+	    tftPrint((char *)strT, 128, 0, 0);
+
+}
+
+
 
 /**
  * @fn		    BalancerUpdatePitch
@@ -448,14 +600,9 @@ static void visualisationTOF(TOFSensor_t *TOFSENS)
  */
 static void BalancerUpdatePitch(Balancer_t *b) {
 	/* RunInit: when TaskMode M_Bala or M_DistCtrl is entered */
+	setLED(RED_off);
 	if (b->RunInit) {
-		tftSetRotation(LANDSCAPE_FLIP);
-		tftFillScreen(tft_BLACK);
-		tftSetColor(tft_RED, tft_WHITE);
-		tftPrint("DHBW Bala-V2.0", 0, 0, 0);
-		tftSetColor(tft_GREEN, tft_BLACK);
-		dispMPUBat(b->pIMU, b->pBatADC);
-		StepperIHold(b, true);					//IHold switched on
+	    StepperIHold(b, true);					//IHold switched on
 		StepperResetPosition(b->pStepL);  		//resetPosition
 		StepperResetPosition(b->pStepR);
 		b->incRot = 0;
@@ -481,21 +628,26 @@ static void BalancerUpdatePitch(Balancer_t *b) {
         b->pIMU->RPY[0] = 2;            // MPU y-axis points forward
         b->pIMU->RPY[1] = 3;            // MPU z-axis points to the left
         b->pIMU->RPY[2] = -1;           // MPU x-axis points down
-		b->pIMU->timebase = (float) (StepTaskTimeSet+1) * 10e-4;  		// CycleTime for calc from Gyro to angle fitting
+		//b->pIMU->timebase = (float) (bala.StepTaskTime+1) * 10e-4;  		// CycleTime for calc from Gyro to angle fitting
+        b->pIMU->timebase = (float) TA_INNER * 10e-1;  		// CycleTime for calc from Gyro to angle fitting
 		b->RunInit = false;
 	}
 
+
+
 	/* Read pitch from IMU + fall detection */
-	setLED(RED_off);
+	//setLED(RED_off);
 	mpuGetPitch(b->pIMU);
-	setLED(RED_on);
+	//setLED(RED_on);
 
 	float pitch = b->pIMU->pitch;
 
-	if (fabs(pitch) > PITCH_FALL_RAD) {
+	if (fabs(pitch) > PITCH_FALL_RAD)
+	{
 		// Robot fallen -> reset
 		b->activeMove = false;
-
+		b->TaskMode = M_IDLE;
+		setLED(MAGENTA);
 		// Re-init PID to clear integral windup
 		PID.init(&b->PID_phi,
 				b->ParamValue[a_piKP], b->ParamValue[a_piKI],
@@ -518,16 +670,25 @@ static void BalancerUpdatePitch(Balancer_t *b) {
 		b->rampRot    = 0;
 		return;                         // skip balance computation
 	}
-
+	else
+	{
 	/* Check if balance action needed */
-	if (fabs(pitch) < PITCH_ACTIVE) {
-		setLED(GREEN);
-		b->activeMove = true;           // pitch small enough start balancing
-	} else {
-		setLED(YELLOW);
-		StepperIHold(b, true);          // not balanced yet, but hold motors
+		if (fabs(pitch) < PITCH_ACTIVE)
+		{
+			setLED(GREEN);
+			b->activeMove = false;           // pitch small enough no balancing
+			if (b->TaskMode == M_IDLE)
+			{
+				StepperIHold(b, false);          // set motor current for balancing
+				b->TaskMode =  M_DistCtrl;
+			}
+		}
+		else
+		{
+			b->activeMove = true;           // pitch not small enough start balancing
+			setLED(YELLOW);
+		}
 	}
-
 	/* Active PID balancing with stepper commands */
 	if (b->activeMove) {
 		// Clamp pitchOffset so outer loop cannot destabilise the inner loop
@@ -547,7 +708,7 @@ static void BalancerUpdatePitch(Balancer_t *b) {
 
 		if (b->stepRenable) {
 			// Right motor cycle
-			setLED(RED_off);
+			//setLED(RED_off);
 			if (!b->resetStepR) {
 				b->curMotR = (int16_t)StepperGetPos(b->pStepR);     // 0.3 ms
 			} else {
@@ -559,7 +720,7 @@ static void BalancerUpdatePitch(Balancer_t *b) {
 			b->posMotR = (int16_t)(setPitch + b->tarPosR);
 			StepperSetPos(b->pStepR, b->posMotR);                   // 0.4 ms
 			b->stepRenable = false;
-			setLED(RED_on);
+			//setLED(RED_on);
 		} else {
 			// Left motor cycle
 			if (!b->resetStepL) {
@@ -576,7 +737,7 @@ static void BalancerUpdatePitch(Balancer_t *b) {
 			b->stepRenable = true;
 		}
 	}
-	setLED(RED_off);
+	setLED(RED_on);
 }
 
 /**
@@ -679,44 +840,7 @@ static void BalancerUpdateDist(Balancer_t *b)
     b->pitchOffset = tarAccel * b->accel2pitchK;
 }
 
-/**
- * @fn		    BalancerUpdateDisplay
- *
- * @brief       Refresh the data area of the TFT.
- *
- * @details     Two responsibilities:
- *              1. If TOF was detected (devMask DevTOF1) and a fresh
- *                 sample is ready, call @ref visualisationTOF().
- *              2. In passive / diagnostic modes (and in M_Bala when not
- *                 actively moving) call @ref dispMPUBat(). Skipping it during active balancing
- *                 prevents the SPI display refresh (and the embedded I2C
- *                 mpuGetTemp call).
- *                 In M_DistCtrl, BalancerUpdateDisplay() itself is only called when |pitch| < 1°
- *                 (gated in main.c's DispTask).
- *
- * @param[in]   b   Pointer to the Balancer_t object.
- *
- * @returns     ---
- */
-static void BalancerUpdateDisplay(Balancer_t *b) {
-	/* TOF distance visualisation (reference lines 748–755) */
-	if ((b->devMask & DevTOF1) != 0) {
-		if (TOF_read_distance_task(b->pTOF)) {
-			visualisationTOF(b->pTOF);
-		}
-	}
 
-	/* Battery + temperature (reference lines 834–841)
-	 * Show in diagnostic modes and in M_Bala when not actively moving */
-	if ((b->TaskMode == M_DispMpuData)||
-		(b->TaskMode == M_DispTofData)||
-		(b->TaskMode == M_StepFollowPitch)||
-	    ((b->TaskMode == M_Bala)&&(b->activeMove != true))
-		)
-	{
-		dispMPUBat(b->pIMU, b->pBatADC);
-	}
-}
 
 /* ----------------------------------------------------------------------------
  *   Parameter editor
@@ -803,6 +927,7 @@ static void BalancerParamEdit(Balancer_t *b) {
 	int ButtPos;
 	static int oldButtPos = 0;
 	static int modif = 0;          // index of currently selected parameter
+	const int yLine = 14;
 	char strT[32];
 
 	ButtPos = getRotaryPosition();
@@ -823,12 +948,12 @@ static void BalancerParamEdit(Balancer_t *b) {
 		    PIDclear(&b->PID_velo);
 		    b->ParamValue[a_MODE] = 0;
 		}
-
+		tftSetColor(tft_RED, tft_BLACK);
 		// Display current parameter name and value
 		sprintf(strT, "%s :", ParamTitle[modif]);
-		tftPrintColor((char *)strT, 10, 20, tft_GREEN);
+		tftPrintColor((char *)strT, 10, yLine, tft_GREEN);
 		sprintf(strT, "%+5.3f  ", b->ParamValue[modif]);
-		tftPrintColor((char *)strT, 60, 20, tft_GREEN);
+		tftPrintColor((char *)strT, 60, yLine, tft_GREEN);
 
 		// Sync encoder position to current param value
 		ButtPos = (int)(ParamScale[modif] * b->ParamValue[modif]);
@@ -840,7 +965,8 @@ static void BalancerParamEdit(Balancer_t *b) {
 	if (ButtPos != oldButtPos) {
 		b->ParamValue[modif] = ((float)ButtPos / ParamScale[modif]);
 		sprintf(strT, "%+5.3f  ", b->ParamValue[modif]);
-		tftPrintColor((char *)strT, 60, 20, tft_YELLOW);
+		tftSetColor(tft_RED, tft_BLACK);
+		tftPrintColor((char *)strT, 60, yLine, tft_YELLOW);
 		oldButtPos = ButtPos;
 
 		// Push changed values to HW immediately
@@ -849,59 +975,4 @@ static void BalancerParamEdit(Balancer_t *b) {
 }
 
 
-/* ============================================================================
- *  PUBLIC PROTOTYPE INSTANCE - wires the static methods into the method table
- * ==========================================================================*/
 
-/**
- * @brief   Const "prototype" Balancer with method pointers.
- * @details NOT static -> visible outside this .c file. BalancerCreate()
- *          dereferences this object and copies it into the user-supplied
- *          Balancer_t to wire up methods (prototype-copy,
- *          resembling to the one used by PIDContr_t in regler.c).
- */
-const Balancer_t Balancer = {
-    .init          		= BalancerInit,
-    .updatePitch   		= BalancerUpdatePitch,
-    .updateDist    		= BalancerUpdateDist,
-	.updateDisplay 		= BalancerUpdateDisplay,
-	.DispAlphaNumMPU 	= BalancerDispAlphaNumMPU,
-	.paramEdit     		= BalancerParamEdit,
-};
-
-/* ============================================================================
- *  PUBLIC CONSTRUCTOR
- * ==========================================================================*/
-
-/**
- * @fn		    BalancerCreate
- *
- * @brief       Construct a Balancer_t from a set of HW pointers.
- *
- * @details     Performs the OOP C construction sequence:
- *              copies the const Balancer prototype into *b,
- *              stores the hardware-object pointers, then calls
- *              Balancer.init(b) to configure ParamValue[] and reset
- *              every operating field.
- *
- * @param[in]  	b      Pointer to a Balancer_t.
- * @param[in]   imu    Pointer to MPU6050 object.
- * @param[in]   tof    Pointer to TOF sensor object.
- * @param[in]   stepL  Pointer to LEFT stepper object.
- * @param[in]   stepR  Pointer to RIGHT stepper object.
- * @param[in]   bat    Pointer to battery ADC channel object.
- *
- * @returns     ---
- */
-void BalancerCreate(Balancer_t *b,
-                     MPU6050_t *imu, TOFSensor_t *tof,
-                     Stepper_t *stepL, Stepper_t *stepR,
-                     analogCh_t *bat) {
-    *b = Balancer;          // Copy vtable
-    b->pIMU   = imu;		// Connect HW pointers
-    b->pTOF   = tof;
-    b->pStepL = stepL;
-    b->pStepR = stepR;
-    b->pBatADC= bat;
-    Balancer.init(b);		// Call BalancerInit() -> fill params and states
-}
