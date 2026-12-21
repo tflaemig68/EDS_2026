@@ -157,7 +157,7 @@ void tftSPISenddata(const uint8_t data)
 }
 
 
-// Function sends byte via SPI to controller
+// RGB565-Farbwert mit einem gemeinsamen CS-Impuls senden.
 void tftSPISenddata16(const uint16_t data)
 {
 	spiWriteWord(spi, TFT->CS_PORT, TFT->CS, data);
@@ -578,8 +578,8 @@ static const uint8_t Rcmd3[] = {
 	100							//     100 ms delay
 };
 
-#define putpix(c) { tftSPISenddata(c >> 8); tftSPISenddata(c & 0xFF); }
-//define putpix(c) { tftSPISenddata16(c);} //doesnt work
+// spiWriteWord sendet im 8-Bit-Modus beide Bytes des Pixels (High-Byte zuerst).
+#define putpix(c) tftSPISenddata16((c))
 
 //default values for start Position
 static int colstart = 0; // May be overwritten in init func
@@ -761,10 +761,20 @@ void tftDrawFastVLine(int16_t x, int16_t y, int16_t h, uint16_t color) {
 	if((y+h-1) >= height) h = height-y;
 	tftSetAddrWindow(x, y, x, y+h-1);
 
-	_DC1();
-	while (h--) {
-		putpix(color);
-	}
+    // Eine Scope-Spalte in einem SPI-Transfer loeschen. Das Display
+    // arbeitet im 8-Bit-Modus, RGB565 jeweils mit High-Byte zuerst.
+    _DC1();
+    _CS0();
+    while (h-- > 0)
+    {
+        while (!(spi->SR & SPI_SR_TXE)) {}
+        spi->DR = (uint8_t)(color >> 8);
+        while (!(spi->SR & SPI_SR_TXE)) {}
+        spi->DR = (uint8_t)color;
+    }
+    while (!(spi->SR & SPI_SR_TXE)) {}
+    while (spi->SR & SPI_SR_BSY) {}
+    _CS1();
 }
 
 /*

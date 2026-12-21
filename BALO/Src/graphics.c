@@ -80,7 +80,7 @@ int16_t OSZIrun(Scope_t* Oszi, float *AlphaBeta)
 			timepos = 0;
 			//lcd7735_fillRect(0, oszi[0]-oszi[1], oszi[2]+1, 2*oszi[1], osziColor);  // Clear all
 		}
-		tftDrawFastVLine(timepos+oszi[3], oszi[0], oszi[1]/2, tft_RED);
+		tftDrawFastVLine(timepos+oszi[3], oszi[0], oszi[1]/8, tft_RED);
 		Oszi->TimePos = timepos;
 		return timepos;
 }

@@ -45,8 +45,12 @@ _Min_Stack_Size = 0x400; /* required amount of stack */
 MEMORY
 {
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 96K
-  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 512K
+  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 384K
+  /* F401RE: Sektor 7 nur fuer die Lernwerte, keine ladbare Sektion. */
+  LEARN (!rwx) : ORIGIN = 0x08060000, LENGTH = 128K
 }
+__learn_start = ORIGIN(LEARN);
+__learn_end = ORIGIN(LEARN) + LENGTH(LEARN);
 
 /* Sections */
 SECTIONS

@@ -35,8 +35,8 @@ void activateI2C1()
     gpioSetOutputType(portB, PIN9, OPENDRAIN);   // Widerstaende verwenden!!!
     //gpioSetOutputType(portB, PIN8, PULLUP);
     //gpioSetOutputType(portB, PIN9, PULLUP);
-    // Initialisierung des I2C-Controllers
-    i2cInitI2C(i2c, IC2_DUTY_CYCLE_16_9, 15, I2C_CLOCK_200);
+    // AMIS an beiden Bussen moeglich: unter 360 kHz, TRISE = 5 bei 16 MHz.
+    i2cInitI2C(i2c, I2C_DUTY_CYCLE_2, 5, I2C_CLOCK_333);
     i2cEnableDevice(i2c);                        // MCAL I2C1 activ
 }
 
@@ -57,8 +57,8 @@ void activateI2C2()
      */
     gpioSetOutputType(portB, PIN10, OPENDRAIN);   // Immer externe Pull-up-
     gpioSetOutputType(portB, PIN3, OPENDRAIN);   // Widerstaende verwenden!!!
-    // Initialisierung des I2C-Controllers
-    i2cInitI2C(i2c2, IC2_DUTY_CYCLE_16_9, 15, I2C_CLOCK_200);
+    // AMIS an beiden Bussen moeglich: unter 360 kHz, TRISE = 5 bei 16 MHz.
+    i2cInitI2C(i2c2, I2C_DUTY_CYCLE_2, 5, I2C_CLOCK_333);
     i2cEnableDevice(i2c2);                        // MCAL I2C2 activ
 }
 /*

@@ -31,6 +31,7 @@
 #include <mcalGPIO.h>
 #include <mcalI2C.h>
 #include <ST7735.h>
+#include <graphics.h>
 #include <RotaryPushButton.h>
 #include <adcBAT.h>
 #include <i2cMPU.h>
@@ -55,8 +56,8 @@ uint32_t ST7735_Timer = 0UL;
  * ==========================================================================*/
 static MPU6050_t   MPU1;    //!< IMU instance (MPU6050)
 static TOFSensor_t TOF1;    //!< TOF instance (VL53L0X)
-static Stepper_t   StepL;   //!< Left  stepper (AMIS-30543)
-static Stepper_t   StepR;   //!< Right stepper (AMIS-30543)
+static Stepper_t   StepL;   //!< Left  stepper (TMC222 / AMIS30624)
+static Stepper_t   StepR;   //!< Right stepper (TMC222 / AMIS30624)
 static analogCh_t  adChn;   //!< Battery-voltage ADC channel
 static Balancer_t  BALA;    //!< Central Balancer aggregate
 
@@ -70,248 +71,403 @@ static Balancer_t  BALA;    //!< Central Balancer aggregate
  */
 #define i2cAddr_motL  0x61	//!< Left  AMIS stepper I2C address
 #define i2cAddr_motR  0x60	//!< Right AMIS stepper I2C address
-#define i2cAddr_TOF1  0x29	//!< VL53L0X default I2C address
 /** @} */
 
 #define StepPaCount   5
+// Reihenfolge: iRun, iHold (auch nach Wiedereinschalten), vMin, vMax, Beschleunigung
 static const uint8_t StepPaValue[StepPaCount] = {15, 7, 2, 5, 4};
 static const uint8_t stepMode   = 3;	//!< 1/16 microstepping
 static const bool    stepRotDir = true;	//!< right motor: forward (left motor uses !stepRotDir)
-static uint16_t TOF_DISTANCE_1  = 10;	//!< initial measuredRange [mm]
+static I2C_TypeDef *FindDeviceBus(uint8_t address)
+{
+    if (i2cFindSlaveAddr(I2C1, address) == address) return I2C1;
+    if (i2cFindSlaveAddr(I2C2, address) == address) return I2C2;
+    return NULL;
+}
 
-/* ============================================================================
- *  Initialisation of I2C devices
- * ==========================================================================*/
-/**
- * @fn		    CheckAndInitI2cSlaves
- *
- * @brief       Staged I2C bus discovery + slave initialisation.
- *
- * @details     Replica of the old main.c init sequence
- *              (lines 284..414). Called once per StepTask tick (50 ms)
- *              while bala.TaskMode == M_CheckI2cSlaves. Drives an internal
- *              static state variable "CycleRun" that walks through the
- *              following stages - see also the call sequence below:
- *
- *				Call 1  CycleRun==-4 : StepL find+init, CycleRun++ -3, return
- *				Call 2  CycleRun==-3 : StepR init (falls thru) + TOF detect
- *										+ MPU detect + mpuInit#1 CycleRun=-2
- *				Call 3  CycleRun==-2 : TOF_init_device + mpuInit#2 CycleRun=-1
- *				Call 4  CycleRun==-1 : TOF config+start + mpuInit#3 CycleRun=0
- *
- * @note		this routine intentionally remains in main.c because it reproduces
- *    	  	  	the staged hardware discovery sequence of the reference
- *    	  	  	implementation. A future refactoring could move device-specific
- *    	  	  	discovery steps into the corresponding hardware abstraction modules.
- *
- *
- * @param[in,out] DevMask  Pointer to the Balancer's devMask byte; bits are
- *                         set as devices are discovered.
- * @param[in,out] pStepL   Pointer to LEFT stepper object.
- * @param[in,out] pStepR   Pointer to RIGHT stepper object.
- * @param[in,out] pMPU1    Pointer to MPU6050 object.
- * @param[in,out] pTOF1    Pointer to TOF sensor object.
- *
- * @returns     int - current value of the internal CycleRun counter.
- *              The main loop watches for "0", which means "all required
- *              init steps complete". The DevMask tells the main loop
- *              which devices were actually found.
- */
+/* EDS_2024/TOFTest sequence on the bus selected during discovery. */
+static bool InitVL53L0X(TOFSensor_t *sensor, I2C_TypeDef *bus)
+{
+    initTOFSensorData(sensor, bus, TOF_ADDR_VL53LOX, TOF_DEFAULT_MODE_D, 100);
+    configTOFSensor(sensor, TOF_DEFAULT_MODE_D, true);
+    if (sensor->Ranging_Profiles_t == TOF_RANGINGPROFILE_ERROR || !TOF_init(sensor))
+    {
+        sensor->enableTOFSensor = false;
+        tftPrint("TOF init failed", 0, 80, 0);
+        return false;
+    }
+    return true;
+}
+
+/* Scan all four addresses before configuring any peripheral. The bus
+ * pointers record presence, while DevMask records successful startup. */
 static int CheckAndInitI2cSlaves(uint8_t *DevMask,
                                  Stepper_t *pStepL, Stepper_t *pStepR,
                                  MPU6050_t *pMPU1, TOFSensor_t *pTOF1)
 {
-    I2C_TypeDef *i2c = I2C1, *i2c2 = I2C2;
-    static I2C_TypeDef *i2cMPU  = I2C1;
-    static I2C_TypeDef *i2cSTEP = I2C1;
-    static I2C_TypeDef *i2cTOF  = I2C1;
-    uint8_t foundAddr;
-    static uint8_t i2c_Addr = 1;
-    static int CycleRun = -4;		// stage counter (preserved across calls)
-    int MPU6050ret;
-
-#if BALA_DEBUG
-    static int mpuInitCallCount = 0;
-#endif
-
-    /* CycleRun == -5: dummy bus warm-up - RESERVED, not entered with current static init = -4 */
-    if (CycleRun == -5)
+    static I2C_TypeDef *tofBus, *leftBus, *rightBus, *mpuBus;
+    static enum { SCAN, INIT_TOF, START_TOF, INIT_LEFT, INIT_RIGHT, INIT_MPU, DONE } stage = SCAN;
+    switch (stage)
     {
-        foundAddr = i2cFindSlaveAddr(i2c, i2c_Addr);
-        foundAddr = i2cFindSlaveAddr(i2c2, i2c_Addr);
-        CycleRun++;
-        return (CycleRun);
-    }
+        case SCAN:
+            tofBus   = FindDeviceBus(TOF_ADDR_VL53LOX);
+            leftBus  = FindDeviceBus(i2cAddr_motL);
+            rightBus = FindDeviceBus(i2cAddr_motR);
+            mpuBus   = FindDeviceBus(i2cAddr_MPU6050);
+            stage = tofBus ? INIT_TOF : INIT_LEFT;
+            if (!tofBus) tftPrint("TOF not found", 0, 80, 0);
+            break;
 
-    /* CycleRun == -4: LEFT stepper - detect, init, return */
-    if (((*DevMask & DevStepL) == 0) && (CycleRun == -4))
-    {
-        i2c_Addr = i2cAddr_motL;
-        foundAddr = i2cFindSlaveAddr(i2cSTEP, i2c_Addr);
-        if (foundAddr == 0)
-        {
-            i2cSTEP = I2C2;
-            foundAddr = i2cFindSlaveAddr(i2cSTEP, i2c_Addr);
-        }
-        if (foundAddr == i2c_Addr)
-        {
-            tftPrint((char *)"<-Left  -OK-  \0", 0, 110, 0);
-            StepperInit(pStepL, i2cSTEP, i2c_Addr,
-                        StepPaValue[0], StepPaValue[1],
-                        StepPaValue[2], StepPaValue[3],
-                        stepMode, (uint8_t)!stepRotDir,
-                        StepPaValue[4], 0);
-            stepper.pwmFrequency.set(pStepL, 0);
-            *DevMask |= DevStepL;
-        }
-        else
-        {
-            pStepL->i2cAddress.value = 0;
-        }
-        CycleRun++;
-        return (CycleRun);
-    }
+        case INIT_TOF:
+            stage = InitVL53L0X(pTOF1, tofBus) ? START_TOF : INIT_LEFT;
+            break;
 
-    /* CycleRun == -3: RIGHT stepper */
-    if ((*DevMask & DevStepR) == 0)
-    {
-        foundAddr = i2cFindSlaveAddr(i2cSTEP, i2cAddr_motR);
-        if (foundAddr != 0)
-        {
-            tftPrint((char *)"Right->\0", 104, 110, 0);
-            StepperInit(pStepR, i2cSTEP, i2cAddr_motR,
-                        StepPaValue[0], StepPaValue[1],
-                        StepPaValue[2], StepPaValue[3],
-                        stepMode, (uint8_t)stepRotDir,
-                        StepPaValue[4], 0);
-            stepper.pwmFrequency.set(pStepR, 0);
-            *DevMask |= DevStepR;
-            i2cSetClkSpd(i2cSTEP, I2C_CLOCK_200);
-        }
-        else
-        {
-            pStepR->i2cAddress.value = 0;
-        }
-    }
-    /* no return - falls through to TOF + MPU */
+        case START_TOF:
+            if (TOF_start_continuous(pTOF1))
+            {
+                *DevMask |= DevTOF1;
+                tftPrint("TOF init OK", 0, 80, 0);
+            }
+            else
+            {
+                pTOF1->enableTOFSensor = false;
+                tftPrint("TOF start failed", 0, 80, 0);
+            }
+            stage = (!leftBus && !rightBus) ? INIT_MPU : INIT_LEFT;
+            break;
 
-    /* TOF: set I2C address (CycleRun == -3) */
-    if (((*DevMask & DevTOF1) == 0) && (CycleRun == -3))
-    {
-        pTOF1->i2c_tof          = i2cTOF;
-        pTOF1->TOF_address_used = i2cAddr_TOF1;
-    }
-
-    /* TOF: detect sensor (CycleRun <= -3) */
-    if (((*DevMask & DevTOF1) == 0) && (CycleRun <= -3))
-    {
-        if (TOF_init_address(pTOF1))
+        case INIT_LEFT:
+        case INIT_RIGHT:
         {
-            initTOFSensorData(pTOF1, i2cTOF, TOF_ADDR_VL53LOX,
-                              TOF_DEFAULT_MODE_D, TOF_DISTANCE_1);
-            tftPrint((char *)"TOF found \0", 0, 80, 0);
-            *DevMask |= DevTOF1;
+            bool left = stage == INIT_LEFT;
+            I2C_TypeDef *bus = left ? leftBus : rightBus;
+            Stepper_t *motor = left ? pStepL : pStepR;
+            // Ein Adress-ACK allein reicht fuer die Freigabe der Motormodi nicht.
+            uint8_t bit = left ? DevStepL : DevStepR;
+            *DevMask &= (uint8_t)~bit;
+            motor->icType = stepper.icType;
+            bool ready = bus && StepperInit(motor, bus, left ? i2cAddr_motL : i2cAddr_motR,
+                            StepPaValue[0], StepPaValue[1], StepPaValue[2], StepPaValue[3],
+                            stepMode, left ? !stepRotDir : stepRotDir, StepPaValue[4], 0);
+            if (ready)
+            {
+                *DevMask |= bit;
+                // Eine Zeile je Motor. Das Fragezeichen kennzeichnet die
+                // nicht eindeutige TMC222-Signatur, OK die Parameterpruefung.
+                char line[21];
+                snprintf(line, sizeof line, "%c %s OK", left ? 'L' : 'R',
+                         motor->icType.value == STEPPER_IC_TMC222 ? "TMC222?" : "AMIS30624");
+                tftPrint(line, 0, left ? 95 : 110, 0);
+            }
+            else
+            {
+                motor->i2cAddress.value = 0;
+                if (bus) tftPrint(left ? "L ERR" : "R ERR", 0, left ? 95 : 110, 0);
+            }
+            stage = left ? INIT_RIGHT : INIT_MPU;
+            break;
         }
-        else
-        {
-            tftPrint((char *)"TOF not found \0", 0, 80, 0);
-        }
-    }
 
-    /* TOF: device init (CycleRun == -2) */
-    if (((*DevMask & DevTOF1) != 0) && (CycleRun == -2))
-    {
-        bool initResult = TOF_init_device(pTOF1);
-        if (initResult)
-        {
-            tftPrint((char *)"TOF init OK\0", 0, 80, 0);
-        }
-    }
+        case INIT_MPU:
+            if (mpuBus)
+            {
+                int result = mpuInit(pMPU1, mpuBus, i2cAddr_MPU6050,
+                                     FSCALE_250, ACCEL_2g, LPBW_184, NO_RESTART);
+                if (result < 0) break;
+                if (result == 0)
+                {
+                    *DevMask |= DevMPU1;
+                    tftPrint("MPU6050 OK", 0, 65, 0);
+                }
+            }
+            stage = DONE;
+            break;
 
-    /* TOF: configure + start continuous (CycleRun == -1) */
-    if (((*DevMask & DevTOF1) != 0) && (CycleRun == -1))
-    {
-        configTOFSensor(pTOF1, TOF_DEFAULT_MODE_D, true);
-        TOF_start_continuous(pTOF1);
+        case DONE:
+            break;
     }
-
-    /* MPU: detect + first init step (CycleRun == -3) */
-    if (CycleRun == -3)
-    {
-        foundAddr = i2cFindSlaveAddr(i2cMPU, i2cAddr_MPU6050);
-        if (foundAddr == 0)
-        {
-            i2cMPU = I2C2;
-            foundAddr = i2cFindSlaveAddr(i2cMPU, i2cAddr_MPU6050);
-        }
-        if (foundAddr != 0)
-        {
-            tftPrint((char *)"MPU6050 OK \0", 0, 95, 0);
-            *DevMask |= DevMPU1;
-            MPU6050ret = mpuInit(pMPU1, i2cMPU, i2cAddr_MPU6050,
-                                 FSCALE_250, ACCEL_2g, LPBW_184, NO_RESTART);
-            CycleRun = MPU6050ret;
-#if BALA_DEBUG
-            mpuInitCallCount++;
-            { char d[24]; sprintf(d, "mI#%d r=%d ", mpuInitCallCount, MPU6050ret);
-              tftPrintColor(d, 0, 70, tft_MAGENTA); }
-#endif
-        }
-        else
-        {
-            pMPU1->i2c_address = 0;
-        }
-        return (CycleRun);
-    }
-
-    /* MPU: continue init (mpuInit steps -2 -> -1 -> 0) */
-    if (((*DevMask & DevMPU1) > 0) && (CycleRun < 0))
-    {
-        MPU6050ret = mpuInit(pMPU1, i2cMPU, i2cAddr_MPU6050,
-                             FSCALE_250, ACCEL_2g, LPBW_184, NO_RESTART);
-        CycleRun = MPU6050ret;
-#if BALA_DEBUG
-        mpuInitCallCount++;
-        { char d[24]; sprintf(d, "mI#%d r=%d ", mpuInitCallCount, MPU6050ret);
-          tftPrintColor(d, 0, 70, tft_MAGENTA); }
-#endif
-        return (CycleRun);
-    }
-
-    return (CycleRun);
+    return stage == DONE ? 0 : -1;
 }
 
-#if StepTaskINT > 0
+#define BALANCE_DEVICES (DevStepL | DevStepR | DevMPU1)
+
+static const struct {
+    TaskModus mode;
+    char *label;
+    uint8_t required;
+} modes[] = {
+    { M_DispTofData,     "TOF-MPU-Grafik",    DevTOF1 },
+    { M_DispMpuData,     "TOF-MPU-Werte",     DevMPU1 | DevTOF1 },
+    { M_StepFollowPitch, "M_StepFollowPitch", BALANCE_DEVICES },
+    { M_Bala,            "M_Bala",            BALANCE_DEVICES },
+    { M_DistCtrl,        "M_DistCtrl",        BALANCE_DEVICES | DevTOF1 },
+    { M_LearnDistCtrl,   "M_LearnDistCtrl",   BALANCE_DEVICES | DevTOF1 }
+};
+
+#define MODE_COUNT (sizeof modes / sizeof modes[0])
+
+static bool ModeAvailable(TaskModus mode, uint8_t devices)
+{
+    for (unsigned i = 0; i < MODE_COUNT; ++i)
+        if (modes[i].mode == mode)
+        {
+            uint8_t present = devices & modes[i].required;
+            return mode == M_DispMpuData ? present != 0 : present == modes[i].required;
+        }
+    return false;
+}
+
+// SmallFont: 8 x 12 Pixel. Kopf- und Fusszeile gehoeren updateDisplay().
+enum { MENU_TITLE_Y = 13, MENU_FIRST_Y = 25, MENU_ROW_HEIGHT = 12,
+       MENU_HINT_Y = DISPLAY_FOOTER_Y - 13 };
+_Static_assert(MENU_FIRST_Y + MODE_COUNT * MENU_ROW_HEIGHT <= MENU_HINT_Y,
+               "Menu entries overlap the status area");
+static bool menuVisible;
+
+/* The encoder belongs exclusively to this menu until a button press. */
+static TaskModus SelectMode(uint8_t devices)
+{
+    static int selected;
+    static int count;
+    static unsigned available[MODE_COUNT];
+    if (!menuVisible)
+    {
+        setLED(BLUE);
+        // updateDisplay loescht beim ersten Aufruf den Bildschirm.
+        // Deshalb zuerst Statuszeilen und erst danach das Menue zeichnen.
+        bala.updateDisplay(&BALA);
+        systickSetTicktime(&BALA.DispTaskTick, bala.DispTaskTick);
+        tftSetColor(tftColor565(135, 206, 250), tft_BLACK);
+        tftPrint("Modus waehlen", 0, MENU_TITLE_Y, 0);
+        count = 0;
+        for (unsigned i = 0; i < MODE_COUNT; ++i)
+        {
+            if (!ModeAvailable(modes[i].mode, devices)) continue;
+            available[count] = i;
+            tftPrint(modes[i].label, 16, MENU_FIRST_Y + MENU_ROW_HEIGHT * count, 0);
+            ++count;
+        }
+        if (!count)
+        {
+            tftPrint("Kein Sensor bereit", 0, MENU_FIRST_Y, 0);
+        }
+        else
+        {
+            tftPrint(count > 1 ? "Drehen + Druecken" : "Druecken: Start",
+                     0, MENU_HINT_Y, 0);
+        }
+        setRotaryPosition(0);
+        (void)getRotaryPushButton();
+        selected = -1;
+        menuVisible = true;
+    }
+    if (!count) return M_CheckI2cSlaves;
+
+    int choice = getRotaryPosition() % count;
+    if (choice < 0) choice += count;
+    if (choice != selected)
+    {
+        // Die Statusausgabe hat zwischenzeitlich die Textfarbe gewechselt.
+        tftSetColor(tftColor565(135, 206, 250), tft_BLACK);
+        if (selected >= 0) tftPrint(" ", 0, MENU_FIRST_Y + MENU_ROW_HEIGHT * selected, 0);
+        tftPrint(">", 0, MENU_FIRST_Y + MENU_ROW_HEIGHT * choice, 0);
+        selected = choice;
+    }
+    if (!getRotaryPushButton()) return M_CheckI2cSlaves;
+
+    menuVisible = false;
+    setRotaryPosition(0);
+    tftSetColor(tft_GREEN, tft_BLACK);
+    TaskModus mode = modes[available[selected]].mode;
+    if (mode == M_DispMpuData)
+    {
+        // Kopf- und Fusszeile bleiben erhalten, nur die Menueeintraege entfernen.
+        tftFillRect(0, 12, _TFTX, DISPLAY_FOOTER_Y - 12, tft_BLACK);
+    }
+    else
+    {
+        tftFillScreen(tft_BLACK);
+        if (mode != M_DispTofData)
+            tftPrint(modes[available[selected]].label, 0, 0, 0);
+    }
+    return mode;
+}
+
+static Scope_t tofScope;
+static bool measurementReady;
+static volatile uint32_t measurementMs;
+#include "learnDistCtrl.inc"
+static uint32_t lastMpuMs;
+#define MPU_VALUES_PERIOD_MS 2U
+
+/* Keep I2C in the main loop, including between slow TFT writes. */
+static void SampleMpuValues(Balancer_t *b)
+{
+    if (b->TaskMode != M_DispMpuData || !measurementReady || !(b->devMask & DevMPU1))
+        return;
+    uint32_t now = measurementMs;
+    uint32_t elapsed = now - lastMpuMs;
+    if (elapsed < MPU_VALUES_PERIOD_MS) return;
+    b->pIMU->timebase = elapsed * 0.001f;
+    if (mpuGetPitch(b->pIMU) == I2C_OK) lastMpuMs = now;
+}
+
+#define TOF_GRAPH_MAX_MM 500U
+enum { PITCH_LIMIT_DEG = 30, LEGEND_Y = 12, TOF_PLOT_Y = LEGEND_Y + 24,
+       TOF_PLOT_HEIGHT = DISPLAY_FOOTER_Y - TOF_PLOT_Y };
+
+static bool IsDriveMode(TaskModus mode)
+{
+    return mode == M_StepFollowPitch || mode == M_Bala || IsDistanceMode(mode);
+}
+
+// Eigene Zeitbasis fuer die LED: 1000 ms je Farbe, ohne Wartezeit im Regler.
+static void UpdateDistLed(TaskModus mode, bool following, uint32_t now)
+{
+    static bool active, wasFollowing, yellow;
+    static uint32_t last;
+    if (mode != M_DistCtrl)
+    {
+        active = false;
+        return;
+    }
+    // Bei Erkennung oder Verlust sofort die neue Statusfarbe anzeigen.
+    if (!active || following != wasFollowing)
+    {
+        active = true;
+        wasFollowing = following;
+        last = now;
+        yellow = false;
+    }
+    else if ((uint32_t)(now - last) >= 1000U)
+    {
+        last += 1000U;
+        yellow = !yellow;
+    }
+    else return;
+
+    setLED(yellow ? YELLOW : (following ? GREEN : RED));
+}
+
+static uint8_t drivePlotTick;
+
+// Text nur beim Moduswechsel ausgeben, nie periodisch im Regelbetrieb.
+static void InitPitchScope(Balancer_t *b)
+{
+    drivePlotTick = 0;
+    b->pTOF->distanceFromTOF = TOF_VL53L0X_OUT_OF_RANGE;
+    Scope.init(&tofScope, 0, TOF_PLOT_Y + TOF_PLOT_HEIGHT / 2,
+               TOF_PLOT_HEIGHT / 2, _TFTX - 1, tft_BLACK, tft_YELLOW, tft_CYAN);
+    tftSetColor(tft_GREEN, tft_BLACK);
+    char legend[21];  /* 20 characters at 8 pixels each */
+    if (b->devMask & DevTOF1)
+        snprintf(legend, sizeof legend, "TOF 0..%u mm", TOF_GRAPH_MAX_MM);
+    else
+        snprintf(legend, sizeof legend, "TOF ---");
+    tftPrintColor(legend, 0, LEGEND_Y, tofScope.ColA);
+    if (b->devMask & DevMPU1)
+    {
+        snprintf(legend, sizeof legend, "MPU Pitch +/-%d deg", PITCH_LIMIT_DEG);
+        tftPrintColor(legend, 0, LEGEND_Y + 12, tofScope.ColB);
+    }
+}
+
+static void DrawPitchScope(Balancer_t *b)
+{
+    const TOFSensor_t *tof = b->pTOF;
+    bool hasDistance = (b->devMask & DevTOF1) && tof->distanceFromTOF != TOF_VL53L0X_OUT_OF_RANGE;
+    bool hasMpu = (b->devMask & DevMPU1) && isfinite(b->pIMU->pitch);
+    if (!hasDistance && !hasMpu) return;
+    float distance = tof->distanceFromTOF * (2.0f / TOF_GRAPH_MAX_MM) - 1.0f;
+    float pitch = hasMpu ? b->pIMU->pitch / (PITCH_LIMIT_DEG * (float)_deg2rad) : 0.0f;
+    /* Hide absent signals without drawing a false zero line. */
+    tofScope.ColA = hasDistance ? tft_YELLOW : tft_BLACK;
+    tofScope.ColB = hasMpu ? tft_CYAN : tft_BLACK;
+    if (!hasDistance) distance = pitch > 0 ? -1.0f : 1.0f;
+    if (!hasMpu) pitch = distance > 0 ? -1.0f : 1.0f;
+    float channels[2] = {distance, pitch};
+    Scope.run(&tofScope, channels);
+}
+
+// Ein Punkt je drei ausgefuehrte Motortasks (3 x 7 ms = 21 ms).
+// TOF und TFT auf verschiedene Takte verteilen. Die MPU wird bereits
+// vom Motorbetrieb abgetastet, der Pitchfilter darf nicht zweimal laufen.
+static void UpdateDriveScope(Balancer_t *b)
+{
+    ++drivePlotTick;
+    if (drivePlotTick == 2 && !IsDistanceMode(b->TaskMode) && (b->devMask & DevTOF1))
+    {
+        // Bei DistCtrl liest allein der Distanzregler den Sensor alle 49 ms.
+        if (!TOF_read_distance_task(b->pTOF))
+            b->pTOF->distanceFromTOF = TOF_VL53L0X_OUT_OF_RANGE;
+    }
+    if (drivePlotTick == 3)
+    {
+        drivePlotTick = 0;
+        DrawPitchScope(b);
+    }
+}
+
+static void UpdateMeasurements(Balancer_t *b)
+{
+    bool graph = b->TaskMode == M_DispTofData;
+    bool hasMpu = (b->devMask & DevMPU1) != 0;
+    TOFSensor_t *tof = b->pTOF;
+    if (!measurementReady)
+    {
+        if (hasMpu)
+        {
+            BalancerConfigurePitch(b);
+            /* Seed the low-pass filter from the first complete frame,
+             * not zeros or the last orientation before menu entry. */
+            b->pIMU->pitch = 0.0f;
+            float filter = b->pIMU->swLowPassFilt;
+            b->pIMU->swLowPassFilt = 1.0f;
+            lastMpuMs = measurementMs;
+            if (!graph) b->pIMU->timebase = MPU_VALUES_PERIOD_MS * 0.001f;
+            int result = mpuGetPitch(b->pIMU);
+            b->pIMU->swLowPassFilt = filter;
+            if (result != I2C_OK) return;
+        }
+        tof->distanceFromTOF = TOF_VL53L0X_OUT_OF_RANGE;
+        if (graph)
+        {
+            tftSetRotation(LANDSCAPE_FLIP);
+            tftFillScreen(tft_BLACK);
+            InitPitchScope(b);
+            setLED(MAGENTA);
+        }
+        systickSetTicktime(&b->DistCtrlTaskTick, 0);
+        systickSetTicktime(&b->DispTaskTick, 0);
+        measurementReady = true;
+    }
+    else if (graph && hasMpu)
+    {
+        mpuGetPitch(b->pIMU);
+    }
+    if (!(b->devMask & DevTOF1) || !isSystickExpired(b->DistCtrlTaskTick)) return;
+    systickSetTicktime(&b->DistCtrlTaskTick, (tof->Ranging_Profile_time)+15);		// Reserve von 20 ms zzgl. der angegebenen Messdauer
+
+    uint8_t status;
+    if (i2cBurstRegRead(tof->i2c_tof, tof->TOF_address_used,
+                        TOF_REG_RESULT_INTERRUPT_STATUS, &status, 1) != I2C_OK ||
+        ((status & 0x07) && !TOF_read_continuous_distance(tof)))
+        tof->distanceFromTOF = TOF_VL53L0X_OUT_OF_RANGE;
+
+    if (graph) DrawPitchScope(b);
+}
+
 // Time-Base Routine - interupt triggered by SystTick
 void SysTick_UserHandler(void)
 {
+    ++measurementMs;
+    blueButtonTick1ms();
 	//update TimerValues
 	if (BALA.StepTaskTick > 0)  --BALA.StepTaskTick ;
 	if (ST7735_Timer > 0 ) --ST7735_Timer ;
 	if (BALA.DispTaskTick > 0 ) --BALA.DispTaskTick;
 	if (BALA.DistCtrlTaskTick > 0) --BALA.DistCtrlTaskTick;
-
-#if StepTaskINT == 2
-	if (CountStepTask
-	switch (BALA.TaskMode)
-	{
-		case M_Bala:
-		case M_DistCtrl:
-		{
-			/* Inner loop runs at every StepTask tick; outer loop
-			 * runs only when its own timer expires. This is the
-			 * cascade implementation for distance control. */
-			bala.updatePitch(&BALA);
-		}
-		break;
-		default:
-		{
-		}
-	}
-#endif  // StepTaskINT == 2
 }
-
-#endif
 
 /* ============================================================================
  *  Begin of the main routine
@@ -341,12 +497,10 @@ void SysTick_UserHandler(void)
  *              The state machine inside the StepTask switch:
  *                M_InitBat        -> read battery
  *                M_CheckI2cSlaves -> drive CheckAndInitI2cSlaves;
- *                                   when ready, pick the best mode:
- *                                     - all of MPU+StepL+StepR -> M_DistCtrl,
- *                                     - else only TOF          -> M_DispTofData,
- *                                     - else only MPU          -> M_DispMpuData.
- *                M_DispMpuData    -> show numeric IMU data.
- *                M_DispTofData    -> show distance.
+ *                                   select an available mode with the encoder.
+ *                M_StepFollowPitch -> open-loop position from MPU pitch.
+ *                M_DispMpuData    -> show numeric TOF and MPU data.
+ *                M_DispTofData    -> plot distance and pitch.
  *                M_Bala           -> inner balance loop control.
  *                M_DistCtrl       -> inner balance + outer distance control.
  *                default          -> reset to M_InitBat.
@@ -356,7 +510,7 @@ void SysTick_UserHandler(void)
  */
 int main(void)
 {
-    int  I2cCheckResult = -1;
+	int  I2cCheckResult = -1;
     BatStat_t BatStatus;
 
     adChn.adc = ADC1;
@@ -380,16 +534,8 @@ int main(void)
 
     /* Build Balancer object */
     BalancerCreate(&BALA, &MPU1, &TOF1, &StepL, &StepR, &adChn);
+    LearnLoad(&BALA); // Nur vollstaendige, gepruefte Datensaetze uebernehmen.
 
-    /* Timer list */
-    uint32_t *timerList[] = {
-        &BALA.StepTaskTick,
-        &ST7735_Timer,
-        &BALA.DispTaskTick,
-        &BALA.DistCtrlTaskTick
-    };
-
-    size_t arraySize = sizeof(timerList) / sizeof(timerList[0]);
     systickSetTicktime(&BALA.StepTaskTick,      bala.StepTaskTick);
     systickSetTicktime(&BALA.DispTaskTick,      bala.DispTaskTick);
     systickSetTicktime(&BALA.DistCtrlTaskTick,  bala.DistCtrlTaskTick);
@@ -406,12 +552,39 @@ int main(void)
             systickUpdateTimerList((uint32_t *)timerList, arraySize);
         }
 #endif
-        bala.paramEdit(&BALA);
+        /* B1 returns to the existing menu only after startup has finished. */
+        if (checkBlueButtom() && I2cCheckResult == 0 && BALA.TaskMode != M_CheckI2cSlaves)
+        {
+            if (BALA.TaskMode == M_LearnDistCtrl)
+            {
+                (void)getRotaryPushButton();
+                LearnRestore(&BALA);
+            }
+            BalancerReturnToMenu(&BALA);
+            measurementReady = false;
+            systickSetTicktime(&BALA.StepTaskTick, 0);
+        }
+
+        if (BALA.TaskMode != M_LearnDistCtrl && BALA.TaskMode != M_DispTofData && BALA.TaskMode != M_CheckI2cSlaves &&
+            (BALA.devMask & DevMPU1))
+        {
+            TaskModus previous = BALA.TaskMode;
+            bala.paramEdit(&BALA);
+            if (BALA.TaskMode != previous && (BALA.TaskMode == M_LearnDistCtrl || !ModeAvailable(BALA.TaskMode, BALA.devMask)))
+                BALA.TaskMode = previous;
+            if (BALA.TaskMode != previous)
+            {
+                measurementReady = false;
+                if (IsDriveMode(BALA.TaskMode) && !IsDriveMode(previous) && previous != M_IDLE)
+                    InitPitchScope(&BALA);
+            }
+        }
+
+        SampleMpuValues(&BALA);
 
         /* ---------------------- StepTask ---------------------- */
         if (isSystickExpired(BALA.StepTaskTick))
         {
-            //systickSetTicktime(&BALA.StepTaskTick, StepTaskTickS[BALA.TaskMode]);
             systickSetTicktime(&BALA.StepTaskTick, bala.StepTaskTick);
             switch (BALA.TaskMode)
             {
@@ -426,65 +599,65 @@ int main(void)
 
                 case M_CheckI2cSlaves:
                 {
-                    setLED(MAGENTA);
+                    // LearnFinish hat die Motoren bereits angehalten. Das Ergebnis
+                    // ohne Zeitlimit stehen lassen und den Tastendruck verbrauchen.
+                    if (learn.resultPending)
+                    {
+                        if (getRotaryPushButton() != 1) break;
+                        learn.resultPending = false;
+                    }
+                    if (I2cCheckResult < 0) setLED(MAGENTA);
 
+                    bool scanning = I2cCheckResult < 0;
                     I2cCheckResult = CheckAndInitI2cSlaves(
                         &BALA.devMask,
                         BALA.pStepL, BALA.pStepR,
                         BALA.pIMU, BALA.pTOF);
 
-                    /* All three required devices present: balance */
-                    if ((I2cCheckResult == 0) &&
-                        (BALA.devMask & DevMPU1) &&
-                        (BALA.devMask & DevStepL) &&
-                        (BALA.devMask & DevStepR))
+                    if (I2cCheckResult < 0) break;
+                    // Die Typen einmal vor dem ersten Menue lesbar lassen.
+                    // Nur den Startbildschirm verzoegern, nicht den blauen Taster.
+                    if (scanning && (BALA.devMask & (DevStepL | DevStepR)))
                     {
-                        BALA.stepLenable = true;
-                        BALA.stepRenable = true;
-                        BALA.TaskMode    = M_DistCtrl;			// Change default task mode here
-                        BALA.RunInit     = true;
-                        setLED(GREEN);
-#if BALA_DEBUG
-                        tftPrintColor((char *)"-> M_DistCtrl     ", 0, 0, tft_GREEN);
-#endif
+                        systickSetTicktime(&BALA.StepTaskTick, 1500UL);
                         break;
                     }
 
-                    /* Fallback: only TOF */
-                    if ((I2cCheckResult == 0) && (BALA.devMask & DevTOF1))
+                    BALA.TaskMode = SelectMode(BALA.devMask);
+                    if (BALA.TaskMode == M_CheckI2cSlaves)
                     {
-                        BALA.TaskMode = M_DispTofData;
-                        setLED(BLUE);
+                        //systickSetTicktime(&BALA.StepTaskTick, StepTaskTickS[M_CheckI2cSlaves]);
                         break;
                     }
-
-                    /* Fallback: only MPU */
-                    if ((I2cCheckResult == 0) && (BALA.devMask & DevMPU1))
+                    // Lernen erst nach separater Startbestaetigung, ohne Parametereditor.
+                    if (BALA.TaskMode == M_LearnDistCtrl)
                     {
-                        BALA.TaskMode = M_DispMpuData;
-                        setLED(GREEN);
+                        LearnPrepare(&BALA);
                         break;
                     }
+                    bool drive = IsDriveMode(BALA.TaskMode);
+                    if (drive) InitPitchScope(&BALA);
+                    BALA.stepLenable = BALA.stepRenable = drive;
+                    BALA.RunInit = drive;
+                    systickSetTicktime(&BALA.DistCtrlTaskTick, bala.DistCtrlTaskTick);
+                    if (BALA.TaskMode != M_DistCtrl) setLED(GREEN);
                 }
                 break;
 
                 case M_DispMpuData:
-                {
-                    bala.DispAlphaNumMPU(&BALA);
-                }
-                break;
-
                 case M_DispTofData:
-                {
-                    setLED(WHITE);
-                    bala.updateDisplay(&BALA);
-                    setLED(BLUE);
-                }
-                break;
+                    UpdateMeasurements(&BALA);
+                    break;
+
+                case M_StepFollowPitch:
+                    bala.followPitch(&BALA);
+                    UpdateDriveScope(&BALA);
+                    break;
 
                 case M_Bala:
                 {
-                   // bala.updatePitch(&BALA);
+                    bala.updatePitch(&BALA);
+                    if (BALA.TaskMode == M_Bala) UpdateDriveScope(&BALA);
 
 #if BALA_DEBUG
                     /* Show MPU config + live pitch every ~700ms */
@@ -495,7 +668,7 @@ int main(void)
                         {
                             char d[32];
 
-                            /* RPY must be 2,3,-1 for correct mounting */
+                            /* V2.7 mounting: RPY 2,3,-1 */
                             sprintf(d, "RPY:%d,%d,%d   ",
                                     BALA.pIMU->RPY[0],
                                     BALA.pIMU->RPY[1],
@@ -521,41 +694,26 @@ int main(void)
                 break;
                 case M_IDLE:
                 {
-                	bala.updatePitch(&BALA);
-				    if (isSystickExpired(bala.DistCtrlTaskTick))
-					{
-						systickSetTicktime(&BALA.DistCtrlTaskTick, bala.DistCtrlTaskTick);
-						TOF_read_distance_task(BALA.pTOF);  // Measured TOF Value update
-					}
-					if (BALA.TaskMode != M_IDLE)
-					{
-						bala.updateDisplay(&BALA);
-					}
+                    bala.updatePitch(&BALA);
                 }
                 break;
+                case M_LearnDistCtrl:
+                    LearnTick(&BALA);
+                    break;
                 case M_DistCtrl:
                 {
                 	/* Inner loop runs at every StepTask tick; outer loop
                 	 * runs only when its own timer expires. This is the
                 	 * cascade implementation for distance control. */
-#if StepTaskINT < 2
                     bala.updatePitch(&BALA);
-#endif
-                    if (isSystickExpired(bala.DistCtrlTaskTick))
+                    if (BALA.TaskMode == M_DistCtrl && isSystickExpired(BALA.DistCtrlTaskTick))
                     {
                     	systickSetTicktime(&BALA.DistCtrlTaskTick, bala.DistCtrlTaskTick);
-                    	//TOF_read_distance_task(BALA.pTOF);   // Measured TOF Value update
-                    	bala.updateDist(&BALA);
-                     }
-                    if (BALA.TaskMode != M_DistCtrl)
-					{
-						bala.updateDisplay(&BALA);
-					}
-
+                        bala.updateDist(&BALA);
+                    }
+                    if (BALA.TaskMode == M_DistCtrl) UpdateDriveScope(&BALA);
                 }
                 break;
-
-                case M_StepFollowPitch:
                 case M_3DGinit:
                 default:
                 {
@@ -564,21 +722,27 @@ int main(void)
                 }
                 break;
             }
+            // Nur im Distanzmodus, auch beim Warten auf das erste Objekt.
+            UpdateDistLed(BALA.TaskMode, BALA.followingObject, measurementMs);
         } /* end StepTask */
 
-        /* ---------------------- DispTask (ca 500 ms) ---------------------- */
+        /* ---------------------- DispTask (490 ms) ---------------------- */
         if (isSystickExpired(BALA.DispTaskTick))
         {
             systickSetTicktime(&BALA.DispTaskTick, bala.DispTaskTick);
-            /* In M_DistCtrl, only update the display when balancer robot is nearly upright.
-             * When updating the display during active tilting (to generate translation acceleration/velocity),
-             * the SPI write delays the pitch control and therefore lead to instability/falling.
-             */
-            if (BALA.TaskMode == M_IDLE)
+            // Der I2C-Scan nutzt denselben TaskMode und zeigt eigene Meldungen.
+            if (menuVisible)
             {
-            	bala.updateDisplay(&BALA);
+                bala.updateDisplay(&BALA);
             }
-            bala.Scope(&BALA);
+            else if (BALA.TaskMode == M_DispMpuData && measurementReady)
+            {
+                // UpdateMeasurements setzt den Timer beim ersten Messwert auf 0.
+                // Danach alle 490 ms zeichnen, MPU zwischen den Zeilen abtasten.
+                bala.updateDisplay(&BALA);
+                SampleMpuValues(&BALA);
+                bala.DispAlphaNumMPU(&BALA, SampleMpuValues);
+            }
         }
 
     }

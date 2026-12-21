@@ -73,7 +73,7 @@ static inline void __i2c_start(I2C_TypeDef *i2c)
 static inline void __i2c_stop(I2C_TypeDef *i2c)
  {
  	i2c->CR1 |= I2C_CR1_STOP;
- 	while (!(i2c->SR2 & I2C_SR2_BUSY));
+    /* STOP is asynchronous. The next transfer waits for an idle bus. */
  }
 
 static inline void __i2c_dummy_read_SR1_SR2(I2C_TypeDef *i2c)
@@ -180,13 +180,13 @@ I2C_RETURN_CODE_t i2cDeselectI2C(I2C_TypeDef *i2c)
  */
 I2C_RETURN_CODE_t i2cSetClkSpd(I2C_TypeDef *i2c, I2C_CLOCKSPEED_t spd)
 {
-    if ( (I2C_CLOCK_50 == spd) || (I2C_CLOCK_100 == spd) ||
-    	 (I2C_CLOCK_200 == spd)|| (I2C_CLOCK_400 == spd) || (I2C_CLOCK_1Mz == spd)		)
+    if (spd == I2C_CLOCK_50 || spd == I2C_CLOCK_100 || spd == I2C_CLOCK_200 ||
+        spd == I2C_CLOCK_333 || spd == I2C_CLOCK_400 || spd == I2C_CLOCK_1Mz)
     {
-    	I2C_WAIT_BUSY(i2c);
-    	i2c->CCR = 0x00;                    // Reset Clock Control Register
-    	i2c->CCR &= ~I2C_CCR_CCR_Msk;    	// deactive bus clock bits
-    	i2c->CCR &= ~I2C_CCR_FS_Msk;    	// deactive fastMode I2C bus clock
+        I2C_WAIT_BUSY(i2c);
+        // STM32F4: CCR nur bei deaktiviertem I2C-Controller programmieren.
+        i2c->CR1 &= ~I2C_CR1_PE;
+        i2c->CCR = 0;
     	switch (spd)
     	{
     		case I2C_CLOCK_50:
@@ -205,6 +205,10 @@ I2C_RETURN_CODE_t i2cSetClkSpd(I2C_TypeDef *i2c, I2C_CLOCKSPEED_t spd)
        				i2c->CCR |= 0x0028;			// Select 200 kHz bus clock
     				break;
     			}
+            case I2C_CLOCK_333:
+                // Fast Mode, DUTY = 0: 16 MHz / (3 * 16) = 333.3 kHz.
+                i2c->CCR = I2C_CCR_FS | 16U;
+                break;
     		case I2C_CLOCK_400:
     		{
     			//i2c->CCR |= I2C_CCR_FS; 	    // fast Mode
@@ -349,6 +353,40 @@ I2C_RETURN_CODE_t i2cSendByteToSlaveReg(I2C_TypeDef *i2c, uint8_t saddr, uint8_t
     return I2C_OK;
 }
 
+// Bei fehlendem ACK oder blockiertem Bus darf die Motorinitialisierung
+// nicht endlos warten. Das Limit gilt je Ereignis, nicht je Telegramm.
+#define I2C_POLL_LIMIT 10000U
+#define I2C_BUS_ERRORS (I2C_SR1_AF | I2C_SR1_BERR | I2C_SR1_ARLO | I2C_SR1_OVR)
+
+static bool waitBurstFlag(I2C_TypeDef *i2c, uint32_t flag)
+{
+    for (uint32_t n = 0; n < I2C_POLL_LIMIT; ++n)
+    {
+        uint32_t status = i2c->SR1;
+        if (status & I2C_BUS_ERRORS) break;
+        if (status & flag) return true;
+    }
+    // Nach Verlust der Buskontrolle kein STOP fuer einen anderen Master senden.
+    if (i2c->SR2 & I2C_SR2_MSL) __i2c_stop(i2c);
+    else i2c->CR1 &= ~I2C_CR1_START;
+    i2c->SR1 &= ~I2C_BUS_ERRORS;
+    return false;
+}
+
+static bool startBurst(I2C_TypeDef *i2c, uint8_t addressByte)
+{
+    uint32_t remaining = I2C_POLL_LIMIT;
+    while (i2c->SR2 & I2C_SR2_BUSY)
+        if (--remaining == 0) return false;
+
+    I2C_RESET_POS(i2c);
+    i2c->CR1 |= I2C_CR1_START;
+    if (!waitBurstFlag(i2c, I2C_SR1_SB)) return false;
+    i2c->DR = addressByte;
+    // ADDR erst im Aufrufer loeschen, sobald ACK/POS konfiguriert sind.
+    return waitBurstFlag(i2c, I2C_SR1_ADDR);
+}
+
 /**
  * @ingroup iic3
  * Burst write data to I2C slave.
@@ -367,31 +405,17 @@ I2C_RETURN_CODE_t i2cSendByteToSlaveReg(I2C_TypeDef *i2c, uint8_t saddr, uint8_t
 */
 I2C_RETURN_CODE_t i2cBurstWrite(I2C_TypeDef *i2c, uint8_t saddr, uint8_t *data, uint8_t len)
 {
-    uint8_t numBytes = 0;
-    I2C_WAIT_BUSY(i2c);                 // Check whether the I2C bus is busy
-
-    I2C_RESET_POS(i2c);                 // May only be active in 16-bit mode
-    __i2c_start(i2c);					 // send start condition
-
-    I2C_START_COMPLETED(i2c);           // Wait until START signal has been sent
-
-    i2c->DR = saddr<<1;                 // Send 7Bit slave address
-    I2C_ADDRESS_COMPLETED(i2c);         // Wait for ADDR ACK
-
-    while (numBytes < len)
+    if (!len) return I2C_OK;
+    if (!startBurst(i2c, saddr << 1)) return I2C_TRANSFER_ERROR;
+    (void)i2c->SR2;  // ADDR loeschen
+    while (len--)
     {
-        __i2c_Chk_TX_empty(i2c);
-        __i2c_dummy_read_SR1_SR2(i2c);		// Reset SR1 & SR2
+        if (!waitBurstFlag(i2c, I2C_SR1_TXE)) return I2C_TRANSFER_ERROR;
         i2c->DR = *data++;
-        I2C_BYTE_TRANSFER_FINISHED(i2c);   // Wait until BTF Flag is set
-
-        numBytes++;
+        // BTF schliesst die ACK-Phase ein, auch beim letzten Parameterbyte.
+        if (!waitBurstFlag(i2c, I2C_SR1_BTF)) return I2C_TRANSFER_ERROR;
     }
-
-    I2C_BYTE_TRANSFER_FINISHED(i2c);   // Wait until BTF Flag is set
-    __i2c_dummy_read_SR1_SR2(i2c);		// Reset SR1 & SR2
-    __i2c_stop(i2c);					  // send stop condition
-
+    __i2c_stop(i2c);
     return I2C_OK;
 }
 
@@ -488,6 +512,69 @@ I2C_RETURN_CODE_t i2cReadByteFromSlaveReg(I2C_TypeDef *i2c, uint8_t saddr, uint8
     return I2C_OK;
 }
 
+// Gemeinsamer STM32F4-Empfang nach erkanntem ADDR, mit und ohne Register.
+static I2C_RETURN_CODE_t receiveBurst(I2C_TypeDef *i2c, uint8_t *data, uint8_t num)
+{
+    if (num == 1U)
+    {
+        /* Single byte: schedule NACK and STOP before reading DR. */
+        I2C_RESET_ACK(i2c);
+        uint32_t mask = __get_PRIMASK();
+        __disable_irq();
+        (void)i2c->SR2;  /* ADDR was observed in SR1 above. */
+        __i2c_stop(i2c);
+        __set_PRIMASK(mask);
+        if (!waitBurstFlag(i2c, I2C_SR1_RXNE)) return I2C_TRANSFER_ERROR;
+        *data = (uint8_t)i2c->DR;
+        return I2C_OK;
+    }
+
+    /* STM32F4 master receiver: use POS for two bytes, otherwise
+     * drain the stream down to the last three bytes before NACK. */
+    I2C_SET_ACK(i2c);
+    if (num == 2U)
+    {
+        I2C_SET_POS(i2c);
+        uint32_t mask = __get_PRIMASK();
+        __disable_irq();
+        (void)i2c->SR2;
+        I2C_RESET_ACK(i2c);
+        __set_PRIMASK(mask);
+    }
+    else
+    {
+        (void)i2c->SR2;
+        while (num > 3U)
+        {
+            if (!waitBurstFlag(i2c, I2C_SR1_RXNE)) return I2C_TRANSFER_ERROR;
+            *data++ = (uint8_t)i2c->DR;
+            --num;
+        }
+        if (!waitBurstFlag(i2c, I2C_SR1_BTF)) return I2C_TRANSFER_ERROR;
+        // Noch drei Bytes: BTF haelt SCL low. Vor dem Lesen von N-2
+        // ACK abschalten, damit das letzte Byte mit NACK endet.
+        I2C_RESET_ACK(i2c);
+        *data++ = (uint8_t)i2c->DR;
+    }
+
+    if (!waitBurstFlag(i2c, I2C_SR1_BTF)) return I2C_TRANSFER_ERROR;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    __i2c_stop(i2c);
+    *data++ = (uint8_t)i2c->DR;
+    *data = (uint8_t)i2c->DR;
+    __set_PRIMASK(mask);
+    // POS erst nach abgeschlossenem STOP zuruecksetzen.
+    if (num == 2U)
+    {
+        uint32_t remaining = I2C_POLL_LIMIT;
+        while (i2c->CR1 & I2C_CR1_STOP)
+            if (--remaining == 0) return I2C_TRANSFER_ERROR;
+        I2C_RESET_POS(i2c);
+    }
+    return I2C_OK;
+}
+
 /**
  * @ingroup iic3
  * Burst read from I2C slave.
@@ -509,89 +596,25 @@ I2C_RETURN_CODE_t i2cReadByteFromSlaveReg(I2C_TypeDef *i2c, uint8_t saddr, uint8
  */
 I2C_RETURN_CODE_t i2cBurstRegRead(I2C_TypeDef *i2c, uint8_t saddr, uint8_t regAddr, uint8_t *data, uint8_t num)
 {
-	I2C_WAIT_BUSY(i2c);
-    //I2C_RESET_POS(i2c);                     // Must be used only in 16-bit transfer
+    if (!num) return I2C_OK;
+    if (!startBurst(i2c, saddr << 1)) return I2C_TRANSFER_ERROR;
+    (void)i2c->SR2;
+    i2c->DR = regAddr;
+    if (!waitBurstFlag(i2c, I2C_SR1_BTF)) return I2C_TRANSFER_ERROR;
 
-    __i2c_start(i2c);					 // send start condition
-    I2C_START_COMPLETED(i2c);           // Wait until START signal has been sent
-
-    i2c->DR = saddr<<1;                        // Send with bit 0 = '0'
-    I2C_ADDRESS_COMPLETED(i2c);             // Wait for ADDR ACK
-
-    __i2c_dummy_read_SR1_SR2(i2c);		// Reset SR1 & SR2
-
-    i2c->DR = regAddr;                      // Send address of the functional register
-
-    __i2c_Chk_TX_empty(i2c);             // Wait until transmit buffer is empty
-    I2C_BYTE_TRANSFER_FINISHED(i2c);
-    __i2c_dummy_read_SR1_SR2(i2c);
-    i2c->CR1 |= I2C_CR1_START;          // Generate I2C RESTART
-    I2C_START_COMPLETED(i2c);           // Checks whether the START signal has been sent
-    i2c->DR = (saddr<<1) | 1;               // Resend 7Bit slave addr with bit 0 = '1'
-    I2C_ADDRESS_COMPLETED(i2c);             // Wait for ADDR ACK
-
-    I2C_SET_ACK(i2c);                       // Enable Acknowledge
-
-    while (num > 0)                          // Start reading multiple values
-    {
-        if (num == 1U)                      // If there is only one byte left...
-        {
-            I2C_RESET_ACK(i2c);             // Disable acknowledge
-            __i2c_dummy_read_SR1_SR2(i2c);		// Reset SR1 & SR2
-            I2C_CHECK_RXBUF_NOT_EMPTY(i2c); // Wait until receive buffer is no longer empty
-
-            *data++ = i2c->DR;              // Read data from data register
-            break;
-        }
-        else                                // More than one byte left
-        {
-        	__i2c_dummy_read_SR1_SR2(i2c);
-        	I2C_CHECK_RXBUF_NOT_EMPTY(i2c); // Wait until receive buffer is no longer empty
-            (*data++) = i2c->DR;            // Read data from data register
-            num--;
-        }
-    }
-    __i2c_dummy_read_SR1_SR2(i2c);
-    //I2C_BYTE_TRANSFER_FINISHED(i2c);
-    __i2c_stop(i2c);
-
-    return I2C_OK;
+    // Registerlesung mit Repeated START, AMIS-Status dagegen mit eigenem START.
+    i2c->CR1 |= I2C_CR1_START;
+    if (!waitBurstFlag(i2c, I2C_SR1_SB)) return I2C_TRANSFER_ERROR;
+    i2c->DR = (saddr << 1) | 1U;
+    if (!waitBurstFlag(i2c, I2C_SR1_ADDR)) return I2C_TRANSFER_ERROR;
+    return receiveBurst(i2c, data, num);
 }
 
 I2C_RETURN_CODE_t i2cBurstRead(I2C_TypeDef *i2c, uint8_t saddr, uint8_t *data, uint8_t num)
 {
-	I2C_WAIT_BUSY(i2c);
-    I2C_RESET_POS(i2c);                     // Must be used only in 16-bit transfer
-
-    __i2c_start(i2c);					 // send start condition
-
-    i2c->DR = (saddr<<1) | 1;               // Resend 7Bit slave addr with bit 0 = '1'
-    I2C_ADDRESS_COMPLETED(i2c);             // Wait for ADDR ACK
-
-    __i2c_dummy_read_SR1_SR2(i2c);		// Reset SR1 & SR2
-
-    I2C_SET_ACK(i2c);                       // Enable Acknowledge
-
-    while (num > 0)                          // Start reading multiple values
-    {
-        if (num == 1U)                      // If there is only one byte left...
-        {
-            I2C_RESET_ACK(i2c);             // Disable acknowledge
-            __i2c_dummy_read_SR1_SR2(i2c);		// Reset SR1 & SR2
-            __i2c_stop(i2c);
-            I2C_CHECK_RXBUF_NOT_EMPTY(i2c); // Wait until receive buffer is no longer empty
-            *data++ = i2c->DR;              // Read data from data register
-            break;
-        }
-        else                                // More than one byte left
-        {
-            I2C_CHECK_RXBUF_NOT_EMPTY(i2c); // Wait until receive buffer is no longer empty
-            (*data++) = i2c->DR;            // Read data from data register
-            num--;
-        }
-    }
-
-    return I2C_OK;
+    if (!num) return I2C_OK;
+    if (!startBurst(i2c, (saddr << 1) | 1U)) return I2C_TRANSFER_ERROR;
+    return receiveBurst(i2c, data, num);
 }
 
 /**
@@ -772,39 +795,40 @@ I2C_RETURN_CODE_t i2cSetRiseTime(I2C_TypeDef *i2c, uint8_t riseTime)
  */
 uint8_t i2cFindSlaveAddr(I2C_TypeDef *i2c, uint8_t i2cAddr)
 {
-    uint32_t simpleDelay;
+    /* An unused bus may have no pull-ups. Never stall discovery on it. */
+    const uint32_t pollLimit = 10000U;
+    uint32_t remaining = pollLimit;
+    while (i2c->SR2 & I2C_SR2_BUSY)
+    {
+        if (--remaining == 0) return 0;
+    }
 
-    __i2c_start(i2c);
-    /*
+    i2c->SR1 &= ~I2C_SR1_AF;
     i2c->CR1 |= I2C_CR1_START;
+    remaining = pollLimit;
     while (!(i2c->SR1 & I2C_SR1_SB))
     {
-        ;
-    }
-*/
-    i2c->DR = i2cAddr<<1;
-    __i2c_dummy_read_SR1_SR2(i2c);
-    /*
-    while (!(i2c->SR1) | !(i2c->SR2))
-    {
-        ;
-    }
-*/
-
-    i2c->CR1 |= I2C_CR1_STOP;
-    for (simpleDelay = 0UL; simpleDelay < 1000UL; simpleDelay++)
-    {
-        ;
+        if (--remaining == 0)
+        {
+            i2c->CR1 &= ~I2C_CR1_START;
+            return 0;
+        }
     }
 
-    if (i2c->SR1 & I2C_SR1_ADDR)
+    i2c->DR = i2cAddr << 1;
+    /* Capture ADDR before the SR1/SR2 read sequence clears it. */
+    uint32_t status;
+    remaining = pollLimit;
+    do
     {
-        return i2cAddr;
-    }
-    else
-    {
-        return 0;
-    }
+        status = i2c->SR1;
+    } while (!(status & (I2C_SR1_ADDR | I2C_SR1_AF | I2C_SR1_BERR | I2C_SR1_ARLO))
+             && --remaining);
+
+    uint32_t bus = i2c->SR2;
+    if (bus & I2C_SR2_MSL) i2c->CR1 |= I2C_CR1_STOP;
+    i2c->SR1 &= ~(I2C_SR1_AF | I2C_SR1_BERR | I2C_SR1_ARLO);
+    return (status & I2C_SR1_ADDR) ? i2cAddr : 0;
 }
 
 I2C_RETURN_CODE_t i2cResetDevice(I2C_TypeDef *i2c)

@@ -11,10 +11,11 @@
  *
  * @file        mcalSPI.c
  * @brief       mcalSPI.c is part of the MCAL library for STM32F4xx.
- * @author      Dipl.-Ing. Ralf Jesse (embedded@ralf-jesse.de)
- * @date        Nov. 12, 2020
+ * 				V 0.2: spiWriteWord() unterstützt jetzt beide Datenformate.
+ * @author      Flaemig based on Dipl.-Ing. Ralf Jesse (embedded@ralf-jesse.de)
+ * @date        Dez 20, 2026
  *
- * @version     0.1
+ * @version     0.2
  * @copyright   GNU Public License Version 3 (GPLv3)
  *
  * This program is free software: you can redistribute it and/or modify
@@ -470,27 +471,28 @@ SPI_RETURN_CODE_t spiWriteWord(SPI_TypeDef *spi, GPIO_TypeDef *port, PIN_NUM_t p
         return GPIO_INVALID_PIN;
     }
 
-    // All parameter check passed successfully!
-
-    // Wait until the TX register is empty
-    while (!(spi->SR & SPI_SR_TXE))
-    {
-        ;
-    }
-
-    // Reset CS
+    // CS bleibt fuer das gesamte 16-Bit-Wort aktiv.
+    __spi_Chk_TX_empty(spi);
     gpioResetPin(port, pin);
 
-    // Transfer new data to the transfer register
-    spi->DR = data;
-
-    // Waits until data has been sent
-    while (spi->SR & SPI_SR_BSY)
+    if (spi->CR1 & SPI_CR1_DFF)
     {
-        // Wait: SPI is still busy
+        // 16-Bit-Rahmen: ein Schreibzugriff sendet das gesamte Wort.
+        spi->DR = data;
+    }
+    else
+    {
+        // 8-Bit-Rahmen: zuerst das High-Byte des RGB565-Pixels senden.
+        // So bleibt die SPI-Konfiguration fuer Displaybefehle erhalten.
+        spi->DR = (uint8_t)(data >> 8);
+        __spi_Chk_TX_empty(spi);
+        spi->DR = (uint8_t)data;
     }
 
-    // Set CS
+    // TXE meldet nur einen leeren Sendepuffer. Erst nach BSY = 0
+    // ist auch das letzte Bit gesendet und CS darf wieder auf High.
+    __spi_Chk_TX_empty(spi);
+    __spi_Chk_notBSY(spi);
     gpioSetPin(port, pin);
 
     return SPI_OK;

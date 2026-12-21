@@ -33,7 +33,8 @@ typedef enum
     I2C_INVALID_DUTY_CYCLE       = -61,
     I2C_INVALID_CLOCK_SPEED      = -62,
     I2C_INVALID_PERIPHERAL_CLOCK = -63,
-    I2C_INVALID_RISE_TIME
+    I2C_INVALID_RISE_TIME,
+    I2C_TRANSFER_ERROR = -64  // NACK, Busfehler oder Zeitlimit
 } I2C_RETURN_CODE_t;
 
 /**
@@ -45,7 +46,8 @@ typedef enum
 	I2C_CLOCK_100, 	      // SCL = 100 kHz
 	I2C_CLOCK_200,
     I2C_CLOCK_400,           // SCL = 400 kHz
-	I2C_CLOCK_1Mz			// 1000kHz _ Fast Mode
+	I2C_CLOCK_1Mz,
+    I2C_CLOCK_333           // Fast Mode, 333.3 kHz bei PCLK1 = 16 MHz
 } I2C_CLOCKSPEED_t;
 
 typedef enum

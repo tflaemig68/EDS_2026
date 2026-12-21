@@ -1,7 +1,7 @@
 /**
  *      i2cAMIS.c
  * 
- *      @file i2cAMIS.c provides the methods to control a stepper via the `AMIS-30624`
+ *      @file i2cAMIS.c provides the methods to control a stepper via TMC222 or AMIS-30624
  *      @author: Stefan Heinrich, Dennis Lotz
  *      Created on: Dez. 05, 2023
  */
@@ -13,6 +13,7 @@
 #include <mcalGPIO.h>
 #include <mcalI2C.h>
 #include <i2cAMIS.h>
+#include <stddef.h>
 
 
 // define the parameter names
@@ -93,54 +94,59 @@ uint8_t getI2CAddress(Stepper_t* stepper)
 	return stepper->i2cAddress.value;
 }
 
-/**
- * set the operating current
- * @param Stepper_t* stepper - the stepper to set the operating current
- * @param uint8_t value - the new operating current
- * @returns void
- */
-
-/**
- * read the data of the first system register of the stepper
- * @param Stepper_t* stepper - the stepper to read the data from
- * @returns void
- */
-void getFullStatus1(Stepper_t* stepper, uint8_t readArray[8])
+// Beide ICs verwenden getrennte I2C-Transaktionen fuer Kommando und Antwort.
+// Das erste Antwortbyte enthaelt 0x80 | 7-Bit-Adresse (E1 links, E0 rechts).
+static bool readMotorStatus(Stepper_t *motor, uint8_t cmd, uint8_t data[8])
 {
-	I2C_TypeDef   *i2c;
-	uint8_t addr;
-	i2c = stepper->i2cBus.i2c;
-	addr = stepper->i2cAddress.value;
-	uint8_t befehl = (uint8_t) 0x81; // 0x81 is the command to get the FullStatus1
-	i2cBurstWrite(i2c, addr, &befehl, 1);
-	//for(int i = 0; i<10000; i++){;}		// small delay
-	i2cBurstRead(i2c, addr, readArray, 8);
+    I2C_TypeDef *bus = motor->i2cBus.i2c;
+    uint8_t addr = motor->i2cAddress.value;
+    if (i2cBurstWrite(bus, addr, &cmd, 1) != I2C_OK ||
+        i2cBurstRead(bus, addr, data, 8) != I2C_OK ||
+        data[0] != (0x80U | addr))
+    {
+        // Auch die bisherigen Getter duerfen keine Teilantwort auswerten.
+        for (unsigned i = 0; i < 8; ++i) data[i] = 0;
+        return false;
+    }
+    return true;
 }
 
-/**
- * read the data of the second system register of the stepper
- * @param Stepper_t* stepper - the stepper to read the data from
- * @returns void
- */
-void getFullStatus2(Stepper_t* stepper, uint8_t readArray[8])
-{ // abspeichern als einzelne parameter im struct
-	uint8_t befehl = (uint8_t) 0xFC; // 0xFc is the command to get the FullStatus2
-	I2C_TypeDef   *i2c;
-	uint8_t addr;
-	i2c = stepper->i2cBus.i2c;
-	addr = stepper->i2cAddress.value;
-	i2cBurstWrite(i2c, addr, &befehl, 1);
-	i2cBurstRead(i2c, addr, readArray, 8);
+static bool getFullStatus1(Stepper_t *motor, uint8_t data[8])
+{
+    return readMotorStatus(motor, 0x81, data);
 }
-/**
- * This method is called once during initialization.
- * The motor is initially set to these values.
- *
- * @param uint8_t addr - 8bit Address of the stepper
- * @param uint8_t rotdir - `TRUE` / `FALSE`
- * @returns void
- */
-void setMotorParam(Stepper_t* stepper)
+
+static bool getFullStatus2(Stepper_t *motor, uint8_t data[8])
+{
+    return readMotorStatus(motor, 0xFC, data);
+}
+
+// Vor dem ersten SetMotorParam beide Statusrahmen lesen. Die ICs haben
+// keine gemeinsame Typ-ID. Beim TMC222 sind die unten geprueften Bits
+// fest auf 1, beim AMIS30624 enthalten sie z.B. Stall- und Schwellwerte.
+// Stimmen alle Bits ueberein, bleibt der TMC222 eine Zuordnung nach Muster.
+static bool detectStepperIC(Stepper_t *motor)
+{
+    uint8_t s1[8], s2[8];
+    motor->icType.value = STEPPER_IC_UNKNOWN;
+    if (!getFullStatus1(motor, s1) || s1[6] != 0xFF ||
+        !getFullStatus2(motor, s2) || !(s2[6] & 0x10U))
+        return false;  // Feste Bits beider ICs oder Adresse ungueltig.
+
+    // Die unteren drei Bits von s2[6] gehoeren zur sicheren Position.
+    bool tmc = (s1[5] & 0x02U) && s1[7] == 0xFF &&
+               (s2[6] & 0xF8U) == 0xF8U && s2[7] == 0xFF;
+    motor->icType.value = tmc ? STEPPER_IC_TMC222 : STEPPER_IC_AMIS30624;
+    return true;
+}
+
+static uint8_t getICType(Stepper_t *motor)
+{
+    return motor->icType.value;
+}
+
+// Erfolg nur bei vollstaendig bestaetigtem SetMotorParam-Telegramm.
+static bool setMotorParam(Stepper_t* stepper)
 {
 	I2C_TypeDef   *i2c;
 	uint8_t Addr = stepper->i2cAddress.value;
@@ -153,13 +159,13 @@ void setMotorParam(Stepper_t* stepper)
 	data[2] = 0xFF;
 	data[3] = (stepper->iRun.value << 4) | (stepper->iHold.value);		// uint8_t xxxx|yyyy x=iRun y=iHold
 	data[4] = (stepper->vMax.value << 4) | (stepper->vMin.value);			// uint8_t xxxx|yyyy x=vMax y=vMin
-	data[5] = (stepper->securePosition.value >> 3) | (stepper->rotationDirection.value << 4) | stepper->acceleration.value;		// uint8_t xxx|y|zzzz   x=securePosition(10:8) y=rotationDirection z=acceleration(3:0)
+	data[5] = (stepper->securePosition.value >> 8) << 5 | (stepper->rotationDirection.value << 4) | stepper->acceleration.value;		// uint8_t xxx|y|zzzz   x=securePosition(10:8) y=rotationDirection z=acceleration(3:0)
 	data[6] = (uint8_t) stepper->securePosition.value;					// =securePosition(7:0)
-	// this line for set Stall Param 0x96
+	// SetMotorParam (0x89), Bit 6 waehlt die PWM-Frequenz.
 	data[7] = 0b10100010 | ((stepper->pwmFrequency.value) << 6) | ((stepper->accelerationShape.value) << 4) | ((stepper->stepMode.value) << 2) | (stepper->pwmJitter.value);
 								// uint8_t 1|w|1|x|yy|1|z  w=pwmFrequency x=accelerationShape y=stepMode z=pwmJitter
 
-	i2cBurstWrite(i2c, Addr, data, 8);
+	return i2cBurstWrite(i2c, Addr, data, 8) == I2C_OK;
 }
 void setStallParam5(Stepper_t* stepper)
 {
@@ -228,8 +234,11 @@ uint8_t getIRun(Stepper_t* stepper)
  */
 void setIHold(Stepper_t* stepper, uint8_t value)
 {
-	stepper->iHold.value = value;
-	setMotorParam(stepper);
+    // Nur bestaetigte Aenderungen speichern, damit StepperIHold nach
+    // einem I2C-Fehler beim naechsten Aufruf erneut schreiben kann.
+    uint8_t previous = stepper->iHold.value;
+    stepper->iHold.value = value & 0x0FU;
+    if (!setMotorParam(stepper)) stepper->iHold.value = previous;
 }
 
 /**
@@ -456,20 +465,17 @@ uint8_t getAccelShape(Stepper_t* stepper)
  */
 int16_t StepperGetPos(Stepper_t* stepper)
 {
-	uint8_t data[8];
-	int16_t i_ret;
-	uint8_t befehl = (uint8_t) 0xFC; // 0xFc is the command to get the FullStatus2
-	I2C_TypeDef   *i2c;
-	uint8_t addr;
-	i2c = stepper->i2cBus.i2c;
-	addr = stepper->i2cAddress.value;
-	i2cBurstWrite(i2c, addr, &befehl, 1);
-	i2cBurstRead(i2c, addr, data, 3);
-
-
-	stepper->position.value = (int16_t) ((((uint16_t) data[1]) << 8) | (uint16_t) data[2]);
-	i_ret = stepper->position.value;
-	return i_ret;
+    uint8_t data[3];
+    uint8_t cmd = 0xFC;
+    I2C_TypeDef *bus = stepper->i2cBus.i2c;
+    uint8_t addr = stepper->i2cAddress.value;
+    // Bei Busfehlern keine unvollstaendige Position uebernehmen.
+    if (i2cBurstWrite(bus, addr, &cmd, 1) == I2C_OK &&
+        i2cBurstRead(bus, addr, data, 3) == I2C_OK && data[0] == (0x80U | addr))
+    {
+        stepper->position.value = (int16_t)(((uint16_t)data[1] << 8) | data[2]);
+    }
+    return stepper->position.value;
 }
 
 /**
@@ -658,15 +664,15 @@ uint16_t   StepperGetMaxRPM(Stepper_t* stepper) {
  * resets the position of the stepper to `0`.
  *
  * @param Stepper_t* stepper - the stepper instance
- * @returns void
+ * @returns true bei bestaetigtem I2C-Befehl
  */
-void StepperResetPosition(Stepper_t* stepper)
+bool StepperResetPosition(Stepper_t* stepper)
 {
 	I2C_TypeDef   *i2c;
 	uint8_t Addr = stepper->i2cAddress.value;
 	i2c = stepper->i2cBus.i2c;
 	uint8_t befehl = (uint8_t) 0x86;
-	i2cBurstWrite(i2c, Addr, &befehl, 1);
+	return i2cBurstWrite(i2c, Addr, &befehl, 1) == I2C_OK;
 }
 
 
@@ -751,9 +757,9 @@ void StepperHardStop (Stepper_t* stepper)
  * @param Stepper_t* stepper - the stepper to initialize
  * @param uint16_t pos1 - the first target step - for more information view data sheet
  * @param uint16_t pos2 - the second target step - for more information view data sheet
- * @returns void
+ * @returns true bei bestaetigtem I2C-Befehl
  */
-void StepperSetDualPosition(Stepper_t* stepper, uint16_t pos1, uint16_t pos2)
+bool StepperSetDualPosition(Stepper_t* stepper, uint16_t pos1, uint16_t pos2)
 {
 	uint8_t befehl = (uint8_t) 0x88;
 	uint8_t data[8];
@@ -769,50 +775,72 @@ void StepperSetDualPosition(Stepper_t* stepper, uint16_t pos1, uint16_t pos2)
 	data[6] = (uint8_t) (pos2 >> 8); 						// seventh byte is the first 8 bits of pos2
 	data[7] = (uint8_t) (pos2 & (uint16_t) 0b0000000011111111); 	// eighth byte is the last 8 bits of pos2
 
-	i2cBurstWrite(i2c, Addr, data, 8);
+	return i2cBurstWrite(i2c, Addr, data, 8) == I2C_OK;
 }
 
-/**
- * all stepper initialization tasks are handled here
- * the motor is set to the values provided by the user
- *
- * @param uint8_t mot_addr - 8bit Address of the stepper
- * @param uint8_t rotdir - `TRUE` / `FALSE`
- * @returns void
- */
-void StepperInit(Stepper_t* stepper, I2C_TypeDef* i2cBus, uint8_t i2cAddress, uint8_t iRun, uint8_t iHold, uint8_t vMin, uint8_t vMax, uint8_t stepMode, uint8_t rotationDirection, uint8_t acceleration, uint16_t securePosition)
+// GetFullStatus1 (AMIS-30624, Tabelle 32) meldet die Schrittweite in
+// Bit 6:5, anders als SetMotorParam (Bit 3:2). PWMFreq ist nicht lesbar.
+static bool motorParamsMatch(const Stepper_t *motor, const uint8_t status[8])
+{
+    uint8_t currents = (motor->iRun.value << 4) | motor->iHold.value;
+    uint8_t speeds = (motor->vMax.value << 4) | motor->vMin.value;
+    uint8_t motion = (motor->accelerationShape.value << 7) |
+                     (motor->stepMode.value << 5) |
+                     (motor->rotationDirection.value << 4) | motor->acceleration.value;
+    return status[1] == currents && status[2] == speeds && status[3] == motion &&
+           status[6] == 0xFF;  // festes Byte zur Erkennung verschobener Antworten
+}
+
+// GetFullStatus1 quittiert u.a. StepLoss. Nur vor der Lernfahrt und
+// nach dem Stop lesen, nie im 7-ms-Takt. Fehler vor dem Neustart melden.
+const char *StepperTmcFault(Stepper_t *motor)
+{
+    if (motor->icType.value != STEPPER_IC_TMC222) return NULL;
+    uint8_t s[8];
+    if (!getFullStatus1(motor, s) || s[6] != 0xff) return "I2C";
+    // TMC222 V1.12, 6.8.1: Status 2 und 3, Index ab Adressbyte.
+    if (s[4] & 0x80) return "VddReset";
+    if (s[4] & 0x10) return "UV2";
+    if (s[4] & 0x0c) return "Temperatur";
+    if (s[5] & 0x0c) return "Ueberstrom";
+    if (s[5] & 0x01) return "CPFail";
+    if (s[4] & 0x20) return "Spule";
+    if (s[4] & 0x40) return "StepLoss";
+    if (!motorParamsMatch(motor, s)) return "Parameter";
+    return NULL;
+}
+
+// Erst nach erfolgreichem Ruecklesen darf der Motor die Startbewegung ausfuehren.
+bool StepperInit(Stepper_t* stepper, I2C_TypeDef* i2cBus, uint8_t i2cAddress, uint8_t iRun, uint8_t iHold, uint8_t vMin, uint8_t vMax, uint8_t stepMode, uint8_t rotationDirection, uint8_t acceleration, uint16_t securePosition)
 {
 	stepper->i2cBus.i2c = i2cBus;
-	stepper->i2cAddress.value = i2cAddress;
+    stepper->i2cAddress.value = i2cAddress;
+    if (!detectStepperIC(stepper)) return false;
+
 	stepper->iRun.value = iRun;
-	stepper->iHold.value = iHold;
+    stepper->iHoldOn = iHold & 0x0FU;
+    stepper->iHold.value = stepper->iHoldOn;
 	stepper->vMin.value = vMin;
 	stepper->vMax.value = vMax;
 	stepper->stepMode.value = stepMode;
 	stepper->rotationDirection.value = rotationDirection;
 	stepper->acceleration.value = acceleration;
 	stepper->securePosition.value = securePosition;
-	/*stepper->iRun.set(stepper, iRun);
-	stepper->iHold.set(stepper, iHold);
-	stepper->vMin.set(stepper, vMin);
-	stepper->vMax.set(stepper, vMax);
-	stepper->stepMode.set(stepper, stepMode);
-	stepper->rotationDirection.set(stepper, rotationDirection);
-	stepper->acceleration.set(stepper, acceleration);
-	stepper->securePosition.set(stepper, securePosition);*/
+    // AMIS30624: PWMFreq (Bit 6 im letzten SetMotorParam-Byte) = 1 fuer 44 kHz.
+    // Beim TMC222 bleibt das Bit 0, da seine PWM-Frequenz fest ist.
+    // Direkt im ersten Parametersatz senden, vor der Startbewegung.
+    stepper->pwmFrequency.value =
+        (stepper->icType.value == STEPPER_IC_AMIS30624) ? 1U : 0U;
+    stepper->accelerationShape.value = 0;
+    stepper->pwmJitter.value = 0;
 
-	uint8_t data[8];
-	getFullStatus1(stepper, data);
-	getFullStatus2(stepper, data);
-	setMotorParam(stepper);
+    uint8_t status[8];
+    if (!setMotorParam(stepper) || !getFullStatus1(stepper, status) ||
+        !motorParamsMatch(stepper, status))
+        return false;
 
-	StepperResetPosition(stepper); 			/*
-												 * reset stepper Position wird auf 0
-												 * so that position cannot be the same as that of `runInit(...)`
-												 * if the positions are the same --> DEADLOCK!
-												 */
-
-	StepperSetDualPosition(stepper, 0x02,0x01); 	// set the target position to pos1 and pos2
+    // Position nullen und die bisherige Startsequenz 2 -> 1 beibehalten.
+    return StepperResetPosition(stepper) && StepperSetDualPosition(stepper, 2, 1);
 }
 
 /**
@@ -824,8 +852,10 @@ void StepperInit(Stepper_t* stepper, I2C_TypeDef* i2cBus, uint8_t i2cAddress, ui
 void setStepper(Stepper_t* stepper, Stepper_t* stepper1) {
 	stepper->i2cBus.i2c = stepper1->i2cBus.i2c;
 	stepper->i2cAddress.value = stepper1->i2cAddress.value;
+    stepper->icType.value = stepper1->icType.value;
 	stepper->iRun.value = stepper1->iRun.value;
-	stepper->iHold.value = stepper1->iHold.value;
+    stepper->iHoldOn = stepper1->iHoldOn;
+    stepper->iHold.value = stepper1->iHold.value;
 	stepper->vMin.value = stepper1->vMin.value;
 	stepper->vMax.value = stepper1->vMax.value;
 	stepper->stepMode.value = stepper1->stepMode.value;
@@ -844,6 +874,11 @@ Stepper_t* getStepper(Stepper_t* stepper) {
 
 // define prototype structure for the stepper
 const Stepper_t stepper = {
+    .icType = {
+        .name = "icType",
+        .description = "0 unknown, 1 TMC222 signature, 2 AMIS30624",
+        .get = getICType,
+    },
 	.i2cBus = { 
 		// do not define default .value here, because the user has to
 		.name = i2cBusName,

@@ -113,6 +113,11 @@ extern void setLED(LED_COLOR_t color);
 /* Gets the state of the push button */
 extern int getRotaryPushButton(void);
 
+/* NUCLEO B1 (PC13). Call the tick hook every millisecond. */
+void blueButtonTick1ms(void);
+/* Consume one press after the button has been released for 20 ms. */
+bool checkBlueButtom(void);
+
 /* Gets the rotary encoder position */
 extern int getRotaryPosition(void);
 

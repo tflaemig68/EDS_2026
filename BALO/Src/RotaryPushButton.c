@@ -80,10 +80,13 @@ const PuBio_t PuBio_bala= {
 };
 
 
-int32_t rotoryPosition = 0; //! Global variable to store the current position of the rotary encoder
+volatile int32_t rotoryPosition = 0; //! Global variable to store the current position of the rotary encoder
 
 
-bool pushButtonFlag = false; //! Global flag to indicate the state of the push button
+static volatile bool bluePressed;
+static volatile uint8_t blueReleaseTicks;
+
+volatile bool pushButtonFlag = false; //! Global flag to indicate the state of the push button
 
 /**
  *  init bool variables
@@ -138,6 +141,11 @@ void initRotaryPushButton(const PuBio_t* pPuBioset)
 	gpioSelectPinMode(RoPuBu.PORT_SW, RoPuBu.PinSW, INPUT);
 	gpioSelectPushPullMode(RoPuBu.PORT_SW, RoPuBu.PinSW, PULLUP);
 
+    /* NUCLEO-F401RE B1 is active low and shares the IRQ with PA10. */
+    gpioInitPort(GPIOC);
+    gpioSelectPinMode(GPIOC, PIN13, INPUT);
+    gpioSelectPushPullMode(GPIOC, PIN13, PULLUP);
+
 	/* Configure EXTI (external interrupt) */
 	extiInit();
 	extiConfigIrq(RoPuBu.PORT_AB, RoPuBu.PinA);	//EXTI on ROT A
@@ -146,6 +154,11 @@ void initRotaryPushButton(const PuBio_t* pPuBioset)
 	extiEnableIrq(RoPuBu.RotSW_IRQ);
 	extiSetTriggerEdge(RoPuBu.RotA_IRQ, FALLING_EDGE);
 	extiSetTriggerEdge(RoPuBu.RotSW_IRQ, RISING_EDGE);
+
+    extiConfigIrq(GPIOC, PIN13);
+    extiSetTriggerEdge(EXTI_PIN13, FALLING_EDGE);
+    EXTI->PR = EXTI_PR_PR13;
+    extiEnableIrq(EXTI_PIN13);
 
 	/* Enable EXTI and NVIC interrupts */
 	NVIC_EnableIRQ(RoPuBu.RotA_IRQn);
@@ -339,26 +352,50 @@ void EXTI0_IRQHandler(void)
 	/* Clear the interrupt flag for ROT A */
 	if (EXTI->PR & EXTI_PR_PR0)
 	{
-		EXTI->PR |= EXTI_PR_PR0;
+		EXTI->PR = EXTI_PR_PR0;
 	}
 }
 
 
-/**
- * @function:	 EXTI15_10_IRQHandler
- * 				 *
- * @brief: 		 EXTI Interrupt Handler for PUSH BUTTON.
- *        		 Sets the PUSH BUTTON flag.
- */
+/* Keep the encoder switch and the board button independent, including
+ * when both edges are pending on entry. PR is write-one-to-clear. */
 void EXTI15_10_IRQHandler(void)
 {
-	/* Set PUSH BUTTON flag */
-	pushButtonFlag = true;
-	/* Clear the interrupt flag for PUSH BUTTON */
-	if (EXTI->PR & EXTI_PR_PR10)
-	{
-		EXTI->PR |= EXTI_PR_PR10;
-	}
+    uint32_t pending = EXTI->PR & (EXTI_PR_PR10 | EXTI_PR_PR13);
+    EXTI->PR = pending;
+    if (pending & EXTI_PR_PR10) pushButtonFlag = true;
+    if (pending & EXTI_PR_PR13)
+    {
+        blueReleaseTicks = 0;
+        bluePressed = true;
+    }
 }
 
+#define BLUE_RELEASE_MS 20U
 
+void blueButtonTick1ms(void)
+{
+    if (!bluePressed) return;
+    if (!gpioGetPinState(GPIOC, PIN13))
+        blueReleaseTicks = 0;
+    else if (blueReleaseTicks < BLUE_RELEASE_MS)
+        ++blueReleaseTicks;
+}
+
+bool checkBlueButtom(void)
+{
+    if (blueReleaseTicks < BLUE_RELEASE_MS) return false;
+
+    /* Consume the event atomically with respect to EXTI and SysTick. */
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    bool released = bluePressed && blueReleaseTicks >= BLUE_RELEASE_MS &&
+                    gpioGetPinState(GPIOC, PIN13);
+    if (released)
+    {
+        bluePressed = false;
+        blueReleaseTicks = 0;
+    }
+    __set_PRIMASK(mask);
+    return released;
+}

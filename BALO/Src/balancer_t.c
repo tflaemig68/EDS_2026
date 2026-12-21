@@ -28,7 +28,7 @@
  *   BalancerUpdateDisplay(), BalancerParamEdit() and
  *   BalancerDispAlphaNumMPU().
  * - Provides private static helper functions:
- *   StepperIHold(), dispMPUBat(), visualisationTOF() and applyParams().
+ *   StepperIHold(), dispMPUBat() and applyParams().
  * - Defines the const Balancer_t prototype instance. This prototype carries
  *   the method-pointer table and is copied into every user-supplied Balancer_t
  *   instance inside BalancerCreate().
@@ -45,16 +45,9 @@
  * TA_OUTER and are used when initializing the PIDContr_t objects.
  *
  * @par Cascade integration
- * The distance-control extension is coupled into the original pitch-control
- * loop through b->pitchOffset. BalancerUpdateDist() computes this value from
- * the outer distance loop and the middle velocity loop. BalancerUpdatePitch()
- * then subtracts the clamped pitch offset from the measured pitch before the
- * inner PID_phi controller is evaluated.
- *
- * In M_Bala, BalancerUpdateDist() is not executed, so the pitch controller
- * behaves as the original balancing loop. When the selected mode is not
- * M_DistCtrl, BalancerParamEdit()() resets the distance-control state,
- * including pitchOffset and tarVelo, to avoid reusing stale outer-loop values.
+ * M_DistCtrl generates a wheel speed from distance and stepper feedback.
+ * Every inner tick integrates the pitch-corrected speed into both wheel
+ * targets. The balance PID keeps a zero pitch reference in both modes.
  *
  * If a fall is detected in BalancerUpdatePitch(), the distance and velocity
  * controller states are additionally reset so that accumulated outer-loop
@@ -77,6 +70,7 @@
 #include <stdio.h>
 #include "balancer_t.h"
 #include <math.h>
+#include <mcalI2C.h>
 #include <mcalSysTick.h>
 #include <mcalGPIO.h>
 #include <ST7735.h>
@@ -101,21 +95,23 @@
 void BalancerCreate(Balancer_t *b, MPU6050_t *imu, TOFSensor_t *tof, Stepper_t *stepL, Stepper_t *stepR, analogCh_t *bat);
 static void BalancerInit(Balancer_t *b);
 static void applyParams(Balancer_t *b);
+static void BalancerFollowPitch(Balancer_t *b);
 static void BalancerUpdatePitch(Balancer_t *b);
 static void BalancerUpdateDist(Balancer_t *b);
 static void BalancerUpdateDisplay(Balancer_t *b);
 static void BalancerDispScope(Balancer_t *b);
 
-static void BalancerDispAlphaNumMPU(Balancer_t *b);
+static void BalancerDispAlphaNumMPU(Balancer_t *b, void (*sample)(Balancer_t *));
 static void BalancerParamEdit(Balancer_t *b);
 
 
 const Balancer_t bala = {
 	.StepTaskTick	    = 7UL,		//!< Inner state machine [ms] (communication to stepper takes <1ms; chosen StepTaskTime = 7ms)
 	.DistCtrlTaskTick   = 49UL,     //!< Outer (distance) loop 50[ms] (currently 7x inner StepTaskTime)
-	.DispTaskTick	 	= 490UL,	//!< Display refresh  600 [ms]
+	.DispTaskTick	 	= 490UL,	//!< Display refresh [ms]
     .init          		= BalancerInit,
-    .updatePitch   		= BalancerUpdatePitch,
+	.followPitch		= BalancerFollowPitch,
+	.updatePitch   		= BalancerUpdatePitch,
     .updateDist    		= BalancerUpdateDist,
 	.updateDisplay 		= BalancerUpdateDisplay,
 	.Scope				= BalancerDispScope,
@@ -129,18 +125,6 @@ const Balancer_t bala = {
 
 static struct ScopeFrame Scope_Demo;	// Instance for Demo Scope
 
-//uint32_t DistCtrlTaskTick = DistCtrlTaskTick_set;
-
-uint32_t StepTaskTickS[] = {
-  50UL,
-  50UL,
-  150UL,
-  50UL,
-  bala.StepTaskTick,
-  bala.StepTaskTick,
-  bala.StepTaskTick,
-  bala.StepTaskTick  		// Mode IDLE
-};									//!< StepTask cycle-time table (same order as TaskModus).
 
 /* ----------- Stepper motors position conversion ----------- */
 /**
@@ -151,9 +135,9 @@ uint32_t StepTaskTickS[] = {
  *          before calling StepperSetPos().
  *          Approximate theoretical value for 200 steps/rev and 1/16 microstepping:
  *          200 * 16 / (2*pi) = 509,3.
- *          The implementation uses 520.
+ *          The implementation uses 510.
  */
-static const int16_t rad2step = 520;
+static const int16_t rad2step = 510;
 
 /**
  * @name Wheel-velocity scaling constants
@@ -165,6 +149,14 @@ static const int16_t rad2step = 520;
 /** @} */
 
 /* ----------- Fall detection ----------- */
+// Startwerte fuer M_DistCtrl. Reserve fuer die schnelle Balancekorrektur lassen.
+// Bremsweg aus der begrenzten Sollneigung, nicht aus der alten Radrampenvorgabe.
+#define DRIVE_LEAN_RAD 0.025f
+#define DRIVE_ACCEL_MM_S2 (9810.0f * DRIVE_LEAN_RAD)
+#define DRIVE_SPEED_MM_S 180.0f
+#define FOLLOW_TARGET_MM 100.0f
+#define FOLLOW_REVERSE_MM 95U
+#define FOLLOW_MAX_MM 120U  // Groessere Rohwerte koennen vom Boden stammen.
 #define PITCH_FALL_RAD 0.35f  		//!< |pitch| > this: robot fallen
 #define PITCH_ACTIVE 0.02f  		//!< |pitch| < this: balanced
 
@@ -196,14 +188,14 @@ static const float defaultParam[PARAM_COUNT] = {
 		8.0f,    	// a_dKP PID_dist proportional gain
 		0.002f,   	// a_dKI PID_dist integral gain
 		0.05f,   	// a_dKD PID_dist derivative gain
-		150.0f,  	// a_dSP distance setpoint [mm]
-		0.2f,      	// a_dLPF MeanVal weight for TOF low-pass
-		6.0f,		// a_distBlind: fallback distance [mm] used when TOF is invalid
+		FOLLOW_TARGET_MM, // a_dSP fester Sollabstand [mm]
+		0.60f,      // a_dLPF: weniger Verzug beim Annaehern an 100 mm
+		6.0f,		// a_distBlind: minimum valid TOF distance [mm]
 		0.50f,      // a_vKP
 		0.00f,      // a_vKI
 		0.00f,      // a_vKD
-		1000.0f,     // a_vMax [mm/s]
-		0.0003f,    // a_a2p accel2pitch gain
+		DRIVE_SPEED_MM_S, // a_vMax [mm/s]
+		4000.0f,    // a_pitchAccel [mm/s^2 pro rad]
 		0.15f,      // a_pClamp variable pitch clamp [rad]
 };
 
@@ -211,7 +203,7 @@ static const char ParamTitle[PARAM_COUNT][5] = {
 	"MODE", "Cour", "poTo", "phiZ", "GyAc", "HwLP", "LP  ",
 	"piKP", "piKI", "piKD", "raRo", "maRo", "raTr",
 	"dKP ", "dKI ", "dKD ", "dSP ", "dLPF", "dBli",
-	"vKP ", "vKI ", "vKD ", "vMax", "a2p ", "pClp"
+	"vKP ", "vKI ", "vKD ", "vMax",  "pAcc", "pClp"
 };					//!< labels for parameter names on the TFT.
 
 /**
@@ -233,7 +225,7 @@ static const float ParamScale[PARAM_COUNT] = {
     0.1,   // a_distBlind 	inc 10mm
     /* Velocity loop */
     10000, 100000, 10000, 0.5,
-    100000, 1000
+    0.01f, 1000  // pAcc: 100 mm/s^2 pro rad je Rastung
 };
 
 /* ============================================================================
@@ -245,35 +237,36 @@ static const float ParamScale[PARAM_COUNT] = {
  *  Others are internal helper functions used only by those methods.
  * ==========================================================================*/
 
-/**
- * void StepperIHold(Balancer_t *b, bool OnSwitch)
- * @param[in]	b			Balancer instance whose left and right steppers are updated
- *
- * @param[in]  	OnSwitch == true;  IHold active;
- *						 == false; IHold reduced to minimum
- * @returns ---
- * function that toggles the stepper holding current
- * Takes Balancer_t* so accessing b->pStepL and R is possible
- */
+// IHold ist ein 4-Bit-Code. Beim TMC222 wuerde 0x0F den maximalen
+// Haltestrom (800 mA) einstellen. Diesen Code nur beim AMIS verwenden.
+static bool updateMotorHold(Stepper_t *motor, bool enabled)
+{
+    if (!motor || !motor->i2cAddress.value) return false;
+
+    // Der aktuelle Registerwert kann noch den typabhaengigen Abschaltcode enthalten.
+    uint8_t hold = motor->iHoldOn;
+    if (!enabled)
+    {
+        // AMIS30624 S. 26: 0x0F schaltet die PWM im Stillstand ab (0 mA).
+        // TMC222 Tab. 12: 0x00 ist das Minimum (59 mA), auch als
+        // vorsichtiger Ersatzwert bei nicht eindeutig erkanntem Typ.
+        hold = motor->icType.value == STEPPER_IC_AMIS30624 ? 0x0FU : 0x00U;
+    }
+
+    // Pro Motor vergleichen: Nach StepperInit kann schon der erste
+    // Ausschaltaufruf einen anderen Haltestrom vorfinden.
+    if (motor->iHold.value == hold) return false;
+    stepper.iHold.set(motor, hold);
+    return motor->iHold.value == hold;
+}
+
 static void StepperIHold(Balancer_t *b, bool OnSwitch)
 {
-	static bool OldStatus = false;
-	const uint8_t iOff = 0x0;  	// switch off the PWM Regulator Value 0xFF only for AMIS
-								// 0xFF only for AMIS IC
-								// 0x0 reduced current to 59mA
-
-	if (OnSwitch == OldStatus) return;   	// commands only active if OnSwitch Status changed
-
-	if (OnSwitch) {
-		stepper.iHold.set(b->pStepL, 2);   	// vMin = 2 (from StepPaValue[2])
-		stepper.iHold.set(b->pStepR, 2);
-		setLED(YELLOW);
-	} else {
-		setLED(RED);
-		stepper.iHold.set(b->pStepL, iOff);
-		stepper.iHold.set(b->pStepR, iOff);
-	}
-	OldStatus = OnSwitch;
+    // Beide Seiten immer pruefen, auch bei gemischter Bestueckung.
+    bool leftChanged = updateMotorHold(b->pStepL, OnSwitch);
+    bool rightChanged = updateMotorHold(b->pStepR, OnSwitch);
+    if (!IsDistanceMode(b->TaskMode) && (leftChanged || rightChanged))
+        setLED(OnSwitch ? YELLOW : RED);
 }
 
 /**
@@ -328,7 +321,9 @@ static void BalancerInit(Balancer_t *b) {
 	b->stepRenable       = false;
 	b->incRot            = 0.0f;
 	b->rampRot           = 0.0f;
-	b->pitchOffset       = 0.0f;
+	b->driveBias = b->drivePitch = b->driveSpeed = b->driveRequest = 0.0f;
+    b->pendingLeft = b->pendingRight = 0.0f;
+    b->followingObject = false;
 	b->distSetpoint      = b->ParamValue[a_dSP];
 	b->tarPosL           = 0.0f;
 	b->tarPosR           = 0.0f;
@@ -339,7 +334,6 @@ static void BalancerInit(Balancer_t *b) {
 	b->veloR     		 = 0.0f;
 	b->prevPosL  		 = 0;
 	b->prevPosR   		 = 0;
-	b->accel2pitchK = b->ParamValue[a_a2p];
 	b->targetTra         = 0.0f;
 	b->targetRot         = 0.0f;
 	b->curMotL           = 0;
@@ -411,14 +405,16 @@ void BalancerCreate(Balancer_t *b,
 static void dispMPUBat(MPU6050_t *pMPU1, analogCh_t *pADChn)
 {
     char strT[32];
-    float temp = mpuGetTemp(pMPU1);
     BatStat_t batStatus = getBatVolt(pADChn);
 
     if (batStatus == halfBat)       { tftSetColor(tft_BLACK, tft_YELLOW); }
     else                            { tftSetColor(tft_WHITE, tft_RED);    }
     if (batStatus == okBat)         { tftSetColor(tft_GREEN, tft_BLACK);  }
-    sprintf(strT, "T:%+3.1f Bat:%3.1fV", temp, pADChn->BatVolt);
-    tftPrint((char *)strT, 10, 110, 0);
+    if (pMPU1)
+        snprintf(strT, sizeof strT, "T:%+3.1f Bat:%3.1fV", mpuGetTemp(pMPU1), pADChn->BatVolt);
+    else
+        snprintf(strT, sizeof strT, "Bat:%3.1fV", pADChn->BatVolt);
+    tftPrint((char *)strT, 10, DISPLAY_FOOTER_Y, 0);
 }
 
 
@@ -441,119 +437,218 @@ static void BalancerDispScope(Balancer_t *b)
 }
 
 
-/**
- * @fn		    BalancerDispAlphaNumMPU
- *
- * @brief       Display MPU accel components (X/Y/Z) as numeric values.
- *
- * @details     Used by the M_DispMpuData diagnostic/debugging mode. Triggers a
- *              fresh accel read on the IMU, then prints the three axes
- *              one above the other at fixed TFT coordinates.
- *
- * @param[in]   b   Pointer to the Balancer_t.
- *
- * @returns     --- (Written prints on the TFT display)
- */
-static void BalancerDispAlphaNumMPU(Balancer_t *b)
+/* Display one coherent frame. Service the sampler between TFT rows. */
+static void BalancerDispAlphaNumMPU(Balancer_t *b, void (*sample)(Balancer_t *))
 {
-    char str[16];
-    mpuGetAccel(b->pIMU);
-    sprintf(str, "%+6.3f", b->pIMU->accel[0]); tftPrint(str, 20, 50, 0);
-    sprintf(str, "%+6.3f", b->pIMU->accel[1]); tftPrint(str, 20, 60, 0);
-    sprintf(str, "%+6.3f", b->pIMU->accel[2]); tftPrint(str, 20, 70, 0);
-}
-
-/**
- * @fn		    visualisationTOF
- *
- * @brief       Display the latest TOF distance value in centimetres.
- *
- * @param[in]   TOFSENS  Pointer to the TOFSensor_t
- *
- * @returns     --- (Written prints on the TFT display)
- */
-static void visualisationTOF(TOFSensor_t *TOFSENS)
-{
-    char buffer[4];
-    const uint16_t distance_min = 25;
-    static uint16_t oldDistance = TOF_VL53L0X_OUT_OF_RANGE;
-
-    if (TOFSENS->distanceFromTOF != TOF_VL53L0X_OUT_OF_RANGE)
-    {
-		if (TOFSENS->distanceFromTOF < distance_min)
-		{
-			tftSetColor(tft_BLACK, tft_YELLOW);
-			tftPrint((char *)">K ", 0, 94, 0);
-		}
-    	else
-    	{
-			if 	((int16_t)fabs((float)TOFSENS->distanceFromTOF - (float)oldDistance) > 3)
-			{
-				sprintf(buffer, "%03d", TOFSENS->distanceFromTOF);
-				tftSetColor(tft_BLACK, tft_GREEN);
-				tftPrint(buffer, 0, 94, 0);
-			}
-    	}
-    }
+    char line[24];
+    unsigned mm = b->pTOF->distanceFromTOF;
+    if (!(b->devMask & DevTOF1) || mm == TOF_VL53L0X_OUT_OF_RANGE)
+        snprintf(line, sizeof line, "TOF    --- mm");
+    else if (mm > TOF_DISPLAY_MAX_MM)
+        snprintf(line, sizeof line, "TOF   >%u mm", TOF_DISPLAY_MAX_MM);
     else
+        snprintf(line, sizeof line, "TOF   %4u mm", mm);
+    tftPrintColor(line, 0, 30, tft_YELLOW);
+
+    if (!(b->devMask & DevMPU1))
     {
-    	tftSetColor(tft_BLACK, tft_YELLOW);
-    	tftPrint((char *)">?|", 0, 94, 0);
+        tftPrint("MPU    ---", 0, 46, 0);
+        return;
     }
-    oldDistance = TOFSENS->distanceFromTOF;
+    sample(b);
+    const MPU6050_t snapshot = *b->pIMU;
+    const MPU6050_t *imu = &snapshot;
+    /* Use the same fused pitch as the graph, displayed in tenths of a degree. */
+    int angle = (int)lroundf(imu->pitch * (10.0f / (float)_deg2rad));
+    unsigned magnitude = (unsigned)(angle < 0 ? -angle : angle);
+    snprintf(line, sizeof line, "Pitch %c%3u.%u deg", angle < 0 ? '-' : '+',
+             magnitude / 10, magnitude % 10);
+    tftPrintColor(line, 0, 46, tft_CYAN);
+
+    /* RPY is a signed, one-based mapping from sensor to chassis axes. */
+    for (int i = 0; i < 3; ++i)
+    {
+        sample(b);
+        int axis = imu->RPY[i];
+        float g = axis < 0 ? -imu->accel[-axis - 1] : imu->accel[axis - 1];
+        int mg = (int)lroundf(g * 1000.0f);
+        magnitude = (unsigned)(mg < 0 ? -mg : mg);
+        snprintf(line, sizeof line, "A%c    %c%u.%03u g", 'X' + i, mg < 0 ? '-' : '+',
+                 magnitude / 1000, magnitude % 1000);
+        tftPrintColor(line, 0, 62 + 15 * i, tft_CYAN);
+    }
 }
+
+/* The mode owns the middle of the screen. Only draw the status rows here. */
+static void BalancerUpdateDisplay(Balancer_t *b)
+{
+    if ((b->DispInit & DispActive) == 0)
+    {
+        tftSetRotation(LANDSCAPE_FLIP);
+        tftFillScreen(tft_BLACK);
+        tftSetColor(tft_RED, tft_WHITE);
+        tftPrint(SW_Version, 0, 0, 0);
+        b->DispInit |= DispActive;
+    }
+
+    char mode[8];
+    tftSetColor(tft_RED, tft_WHITE);
+    snprintf(mode, sizeof mode, "[%d]", (int)b->TaskMode);
+    tftPrint(mode, 128, 0, 0);
+    dispMPUBat((b->devMask & DevMPU1) ? b->pIMU : NULL, b->pBatADC);
+    tftSetColor(tft_GREEN, tft_BLACK);
+}
+
 /**
- * @fn		    BalancerUpdateDisplay
+ * @fn		    BalancerFollowPitch
  *
- * @brief       Refresh the data area of the TFT.
+ * @brief       Pitch Sensor open loop control Stepper .
  *
- * @details     Two responsibilities:
- *              1. If TOF was detected (devMask DevTOF1) and a fresh
- *                 sample is ready, call @ref visualisationTOF().
- *              2. In passive / diagnostic modes (and in M_Bala when not
- *                 actively moving) call @ref dispMPUBat(). Skipping it during active balancing
- *                 prevents the SPI display refresh (and the embedded I2C
- *                 mpuGetTemp call).
- *                 In M_DistCtrl, BalancerUpdateDisplay() itself is only called when |pitch| < 1°
- *                 (gated in main.c's DispTask).
+ * @details     Read pitch from the IMU and control stepper position
  *
  * @param[in]   b   Pointer to the Balancer_t object.
  *
  * @returns     ---
  */
-static void BalancerUpdateDisplay(Balancer_t *b) {
-	char strT[6];
 
-	if ((b->DispInit & DispActive) == 0)
-	{
-		tftSetRotation(LANDSCAPE_FLIP);
-		tftFillScreen(tft_BLACK);
-		tftSetColor(tft_RED, tft_WHITE);
-		tftPrint(SW_Version, 0, 0, 0);
-		tftSetColor(tft_GREEN, tft_BLACK);
-		dispMPUBat(b->pIMU, b->pBatADC);
-		b->DispInit |= DispActive;
-		//tftPrintColor((char *)strT, 0 , 14, tft_GREEN);
-	}
+static void BalancerFollowPitch(Balancer_t *b)
+{
+    MPU6050_t *imu = b->pIMU;
+    if (b->RunInit)
+    {
+        BalancerConfigurePitch(b);
+        StepperIHold(b, true);
+        StepperResetPosition(b->pStepL);
+        StepperResetPosition(b->pStepR);
+        b->posMotL = b->posMotR = 0;
+        b->activeMove = false;
+        imu->pitch = 0.0f;
+    }
 
+    /* Seed the first sample from the current orientation, not a previous mode. */
+    float filter = imu->swLowPassFilt;
+    if (b->RunInit) imu->swLowPassFilt = 1.0f;
+    int result = mpuGetPitch(imu);
+    imu->swLowPassFilt = filter;
+    b->RunInit = false;
 
-	/* TOF distance visualisation (reference lines 748–755) */
-	if ((b->devMask & DevTOF1) != 0)
-	{
-		//TOF_read_distance_task(b->pTOF);
-		visualisationTOF(b->pTOF);
-	}
-	/* Battery + temperature (reference lines 834–841)
-	 * Show in diagnostic modes and in M_Bala when not actively moving */
+    float pitch = imu->pitch;
+    if (result != I2C_OK || !isfinite(pitch) || fabsf(pitch) > 1.0f)
+    {
+        if (b->activeMove)
+        {
+            StepperSoftStop(b->pStepL);
+            StepperSoftStop(b->pStepR);
+        }
+        StepperIHold(b, false);
+        b->activeMove = false;
+        return;
+    }
 
-		dispMPUBat(b->pIMU, b->pBatADC);
-		tftSetColor(tft_RED, tft_WHITE);
-	    sprintf(strT, "[%1d]", b->TaskMode);
-	    tftPrint((char *)strT, 128, 0, 0);
-
+    if (!b->activeMove) StepperIHold(b, true);
+    b->activeMove = true;
+    b->curMotR = StepperGetPos(b->pStepR);
+    b->curMotL = StepperGetPos(b->pStepL);
+    b->posMotR = b->posMotL = (int16_t)lroundf(pitch * rad2step);
+    StepperSetPos(b->pStepR, b->posMotR);
+    StepperSetPos(b->pStepL, b->posMotL);
+    setLED(fabsf(pitch) < 0.05f ? GREEN : YELLOW);
 }
 
+/* Identical mounting and filter settings for measurement and control.
+ * No motor access: this also runs on a sensor-only board. */
+void BalancerConfigurePitch(Balancer_t *b)
+{
+    MPU6050_t *imu = b->pIMU;
+    imu->pitchZero = b->ParamValue[a_phiZ];
+    imu->swLowPassFilt = b->ParamValue[a_LP];
+    imu->pitchFilt = b->ParamValue[a_GyAc];
+    /* V2.7 mounting: atan2(sensor Y, -sensor X), gyro Z. */
+    imu->RPY[0] = 2;
+    imu->RPY[1] = 3;
+    imu->RPY[2] = -1;
+    imu->timebase = TA_INNER;
+    static const MPUlpbw bandwidth[] = {LPBW_260, LPBW_184, LPBW_94, LPBW_44, LPBW_21, LPBW_10, LPBW_5};
+    if (b->ParamValue[a_HwLP] < 0) b->ParamValue[a_HwLP] = 0;
+    if (b->ParamValue[a_HwLP] > 6) b->ParamValue[a_HwLP] = 6;
+    imu->LowPassFilt = bandwidth[(uint8_t)b->ParamValue[a_HwLP]];
+    // Im Abstandsmodus die Verzoegerung der Winkelrueckmeldung reduzieren.
+    // Schnellere manuell gewaehlte Filter beibehalten, andere Modi unveraendert.
+    if (IsDistanceMode(b->TaskMode) && imu->LowPassFilt > LPBW_44)
+        imu->LowPassFilt = LPBW_44;
+    mpuSetLpFilt(imu);
+}
 
+// Nur den Fahranteil zuruecknehmen. Die innere Balanceregelung bleibt aktiv.
+static void ResetObjectFollow(Balancer_t *b)
+{
+    // Beim Objektverlust keine aufintegrierte Fahrkorrektur uebernehmen.
+    if (b->followingObject) b->PID_phi.ISUM = 0.0f;
+    b->followingObject = false;
+    b->driveBias = b->drivePitch = b->driveSpeed = b->driveRequest = 0.0f;
+    b->pendingLeft = b->pendingRight = 0.0f;
+    b->tarVelo = b->veloMeas = b->prevDist = 0.0f;
+    PIDclear(&b->PID_dist);
+    PIDclear(&b->PID_velo);
+    MeanVALclr(&b->LPF_dist, b->ParamValue[a_dLPF]);
+}
+
+static float LimitDrive(float value, float limit)
+{
+    return value > limit ? limit : (value < -limit ? -limit : value);
+}
+
+// 7 ms: Zum Beschleunigen muss der Schwerpunkt zuerst in Fahrtrichtung
+// kippen. Bei positivem Sollwinkel und aufrechtem Fahrzeug setzt der
+// Pitchregler die Raeder kurz zurueck. Erst das Abfangen erzeugt Vortrieb.
+// Die gemessene Grundgeschwindigkeit weiterfuehren, keinen zweiten
+// unabhaengigen Fahrbefehl gegen die Balancekorrektur addieren.
+static void IntegrateWheelTravel(Balancer_t *b, float pitch)
+{
+    const float maxLean = DRIVE_LEAN_RAD; // 1.43 Grad, nur fuer den Sollwert
+    float lean = LimitDrive(b->driveRequest, maxLean);
+    b->drivePitch += LimitDrive(lean - b->drivePitch, 0.25f * TA_INNER);
+    float tilt = LimitDrive(pitch, fabsf(b->ParamValue[a_pClamp]));
+    // Kleinwinkelschaetzung der Schwerpunktsbeschleunigung g * pitch.
+    // Radgeber stuetzen die Geschwindigkeit langfristig gegen Drift.
+    float limit = fminf(fabsf(b->ParamValue[a_vMax]),
+                        b->TaskMode == M_LearnDistCtrl ? 50.0f : DRIVE_SPEED_MM_S);
+    b->driveSpeed = LimitDrive(b->driveSpeed + 9810.0f * tilt * TA_INNER, limit);
+    float speed = LimitDrive(b->driveSpeed + tilt * b->ParamValue[a_pitchAccel] * TA_INNER, limit);
+    float steps = speed * TA_INNER * STEPS_PER_REV / WHEEL_CIRC_MM;
+    b->pendingLeft += steps;
+    b->pendingRight += steps;
+}
+
+// Der Pitch-PID liefert einen Weg pro Radtakt, keine absolute Position.
+// Bei der Fahrt wuerde schon ein kleiner konstanter Pitchfehler ueber
+// ISUM einen immer groesseren Gegenweg zur Geschwindigkeitsvorgabe erzeugen.
+// Deshalb nur bei erfasstem Objekt das Gedaechtnis des I-Anteils auf
+// ca. 25 ms verkuerzen und seinen Beitrag auf 0.5 Mikroschritte begrenzen.
+// P und D bleiben voll wirksam, auch entgegen der Fahrtrichtung.
+static float DrivePitchCorrection(PIDContr_t *pid, float pitch)
+{
+    float iGain = (float)rad2step * pid->KI * pid->TA;
+    if (iGain != 0.0f)
+    {
+        float decay = 0.025f / (0.025f + pid->TA);
+        float sum = LimitDrive(decay * pid->ISUM + pitch, 0.5f / fabsf(iGain));
+        // PID.run addiert die aktuelle Abweichung selbst noch einmal.
+        pid->ISUM = sum - pitch;
+    }
+    return (float)rad2step * PID.run(pid, pitch);
+}
+
+static int16_t DrivePosition(int16_t actual, float correction, float *pending)
+{
+    // Fahrweg und Balance nur einmal runden. Auch kleine Korrekturen
+    // unter einem Mikroschritt bleiben fuer den naechsten Radtakt erhalten.
+    float requested = *pending + correction;
+    int32_t travel = lroundf(requested);
+    *pending = requested - travel;
+    // 16-Bit-Positionszaehler des Treibers laeuft zyklisch ueber.
+    return (int16_t)(uint16_t)(actual + travel);
+}
 
 /**
  * @fn		    BalancerUpdatePitch
@@ -580,16 +675,11 @@ static void BalancerUpdateDisplay(Balancer_t *b) {
  *                   - Reduce stepper current (relax the motors).
  *                   - return.
  *
- *                3. Determine "actively balancing" state:
- *                   - |pitch| < PITCH_ACTIVE -> activeMove = true.
- *                   - Otherwise hold current is kept on but no motor
- *                     command is issued.
+ *                3. Balance above PITCH_ACTIVE or while following an object.
  *
  *                4. Active PID (pitch) step:
- *                   - Clamp pitchOffset to +/- a_pClamp so the outer loop
- *                     can never destabilise the inner loop.
- *                   - error_phi = pitch - pitchOffset.
- *                   - setPitch  = rad2step * PID_phi.run(error_phi).
+ *                   - Balance around zero pitch and add the wheel travel
+ *                     requested by M_DistCtrl to the selected motor.
  *                   - Once activeMove is asserted, command ONE motor (left/right
  *                     alternating via stepRenable toggle)- This keeps
  *                     the per-call I2C load below the 7 ms timing.
@@ -600,52 +690,48 @@ static void BalancerUpdateDisplay(Balancer_t *b) {
  */
 static void BalancerUpdatePitch(Balancer_t *b) {
 	/* RunInit: when TaskMode M_Bala or M_DistCtrl is entered */
-	setLED(RED_off);
-	if (b->RunInit) {
+	if (!IsDistanceMode(b->TaskMode)) setLED(RED_off);
+    if (b->RunInit) {
+        ResetObjectFollow(b);
 	    StepperIHold(b, true);					//IHold switched on
 		StepperResetPosition(b->pStepL);  		//resetPosition
-		StepperResetPosition(b->pStepR);
+        StepperResetPosition(b->pStepR);
+        // Beide Positionszaehler sind bereits genullt, auch fuer die erste Wegmessung.
+        b->resetStepL = b->resetStepR = false;
 		b->incRot = 0;
 		b->tarPosR = 0;
 
-		// Replacement of SetRegParameter()
-		b->pIMU->pitchZero = b->ParamValue[a_phiZ];
-		b->pIMU->swLowPassFilt = b->ParamValue[a_LP];
-		b->pIMU->pitchFilt = b->ParamValue[a_GyAc];
+        BalancerConfigurePitch(b);
 		PID.init(&b->PID_phi,
 				 b->ParamValue[a_piKP], b->ParamValue[a_piKI],
 				 b->ParamValue[a_piKD], TA_INNER);
 
-		// HwLP: config MPU low pass filter
-		MPUlpbw tableLPFValue[7] = {LPBW_260, LPBW_184, LPBW_94, LPBW_44, LPBW_21, LPBW_10, LPBW_5};
-
-		if (b->ParamValue[a_HwLP] < 0) b->ParamValue[a_HwLP] = 0;
-		if (b->ParamValue[a_HwLP] > 6) b->ParamValue[a_HwLP] = 6;
-		b->pIMU->LowPassFilt = tableLPFValue[(uint8_t)b->ParamValue[a_HwLP]];
-		mpuSetLpFilt(b->pIMU);
-
-		// set MPU assemble
-        b->pIMU->RPY[0] = 2;            // MPU y-axis points forward
-        b->pIMU->RPY[1] = 3;            // MPU z-axis points to the left
-        b->pIMU->RPY[2] = -1;           // MPU x-axis points down
-		//b->pIMU->timebase = (float) (bala.StepTaskTime+1) * 10e-4;  		// CycleTime for calc from Gyro to angle fitting
-        b->pIMU->timebase = (float) TA_INNER * 10e-1;  		// CycleTime for calc from Gyro to angle fitting
 		b->RunInit = false;
 	}
 
 
 
 	/* Read pitch from IMU + fall detection */
-	//setLED(RED_off);
-	mpuGetPitch(b->pIMU);
-	//setLED(RED_on);
+    int imuResult = mpuGetPitch(b->pIMU);
+    if (IsDistanceMode(b->TaskMode) && (imuResult != I2C_OK || !isfinite(b->pIMU->pitch)))
+    {
+        if (b->TaskMode == M_LearnDistCtrl) b->TaskMode = M_IDLE; // Lernlauf abbrechen
+        // Ohne aktuellen Pitch keine weitere Fahrt mit dem alten Sollwert.
+        ResetObjectFollow(b);
+        StepperSoftStop(b->pStepL);
+        StepperSoftStop(b->pStepR);
+        return;
+    }
 
 	float pitch = b->pIMU->pitch;
+
+
 
 	if (fabs(pitch) > PITCH_FALL_RAD)
 	{
 		// Robot fallen -> reset
 		b->activeMove = false;
+		if (b->TaskMode != M_IDLE) b->resumeMode = b->TaskMode;
 		b->TaskMode = M_IDLE;
 		setLED(MAGENTA);
 		// Re-init PID to clear integral windup
@@ -653,11 +739,7 @@ static void BalancerUpdatePitch(Balancer_t *b) {
 				b->ParamValue[a_piKP], b->ParamValue[a_piKI],
 				b->ParamValue[a_piKD], TA_INNER);
 
-		PIDclear(&b->PID_dist);
-		PIDclear(&b->PID_velo);
-		b->pitchOffset = 0.0f;
-		b->tarVelo = 0.0f;
-
+        ResetObjectFollow(b);
 		StepperIHold(b, false);         // reduce current to save power
 		b->incRot     = 0;
 		b->tarPosR    = 0;
@@ -673,33 +755,37 @@ static void BalancerUpdatePitch(Balancer_t *b) {
 	else
 	{
 	/* Check if balance action needed */
-		if (fabs(pitch) < PITCH_ACTIVE)
+		// Auch aufrecht muss der Regler kleine Fahrvorgaben umsetzen.
+        if (fabsf(pitch) < PITCH_ACTIVE &&
+            !(IsDistanceMode(b->TaskMode) && b->followingObject))
 		{
-			setLED(GREEN);
+            if (!IsDistanceMode(b->TaskMode)) setLED(GREEN);
 			b->activeMove = false;           // pitch small enough no balancing
 			if (b->TaskMode == M_IDLE)
 			{
-				StepperIHold(b, false);          // set motor current for balancing
-				b->TaskMode =  M_DistCtrl;
+				StepperIHold(b, true);           // set motor current for balancing
+				b->TaskMode = b->resumeMode;
 			}
 		}
 		else
 		{
 			b->activeMove = true;           // pitch not small enough start balancing
-			setLED(YELLOW);
+            if (!IsDistanceMode(b->TaskMode)) setLED(YELLOW);
 		}
 	}
 	/* Active PID balancing with stepper commands */
 	if (b->activeMove) {
-		// Clamp pitchOffset so outer loop cannot destabilise the inner loop
-		float offset = b->pitchOffset;
-		float pClamp = b->ParamValue[a_pClamp];
-		if (offset >  pClamp) offset =  pClamp;
-		if (offset < -pClamp) offset = -pClamp;
-
-		// Inner loop error: positive offset leans forward (closing distance)
-		float error_phi = pitch - offset;
-		float setPitch  = (float)rad2step * PID.run(&b->PID_phi, error_phi);
+        // Nur bei gueltigem Ziel mit dem begrenzten Neigungssollwert regeln.
+        bool drive = IsDistanceMode(b->TaskMode) && b->followingObject;
+        // Den ermittelten Nullpunkt nur in der Fahrt verwenden. Die
+        // Sturzerkennung arbeitet weiterhin mit dem unveraenderten MPU-Wert.
+        if (drive)
+        {
+            pitch -= b->driveBias;
+            IntegrateWheelTravel(b, pitch);
+        }
+        float setPitch = drive ? DrivePitchCorrection(&b->PID_phi, pitch - b->drivePitch)
+                               : (float)rad2step * PID.run(&b->PID_phi, pitch);
 
 		// Rotation ramp
 		if (b->rampRot < 1.0f) {
@@ -717,7 +803,9 @@ static void BalancerUpdatePitch(Balancer_t *b) {
 				b->resetStepR = false;
 			}
 			b->tarPosR = b->curMotR + b->incRot * b->rampRot;
-			b->posMotR = (int16_t)(setPitch + b->tarPosR);
+			b->posMotR = drive
+                ? DrivePosition(b->curMotR, setPitch + b->incRot * b->rampRot, &b->pendingRight)
+                : (int16_t)(setPitch + b->tarPosR);
 			StepperSetPos(b->pStepR, b->posMotR);                   // 0.4 ms
 			b->stepRenable = false;
 			//setLED(RED_on);
@@ -732,112 +820,140 @@ static void BalancerUpdatePitch(Balancer_t *b) {
 			}
 
 			b->tarPosL = b->curMotL - b->incRot * b->rampRot;
-			b->posMotL = (int16_t)(setPitch + b->tarPosL);
+			b->posMotL = drive
+                ? DrivePosition(b->curMotL, setPitch - b->incRot * b->rampRot, &b->pendingLeft)
+                : (int16_t)(setPitch + b->tarPosL);
 			StepperSetPos(b->pStepL, b->posMotL);
 			b->stepRenable = true;
 		}
 	}
-	setLED(RED_on);
+    if (!IsDistanceMode(b->TaskMode)) setLED(RED_on);
 }
 
-/**
- * @fn		    BalancerUpdateDist
- *
- * @brief       Outer (distance) + middle (velocity) loop procedure.
- *
- * @details     Runs at TA_OUTER (currently 49 ms). Sequence:
- *
- *              1. Sample TOF; skip if no new sample is ready.
- *              2. Switch on TOF validity:
- *                 - Valid: filter through MeanVal LPF, compute
- *                   distance-derived velocity.
- *                 - Invalid (out of range or below a_distBlind):
- *                   freeze last filtered distance, zero the
- *                   distance-derived velocity, clear PID_velo to
- *                   prevent integrator wind-up while blind.
- *              3. Outer loop:  error_dist = dist - distSetpoint,
- *                              tarVelo  = clamp(PID_dist.run, +/- a_vMax).
- *              4. Velocity measurement: combine wheel-encoder velocity
- *                 (mean of veloL/veloR) with TOF-derived velocity by
- *                 picking the larger magnitude.
- *              5. Middle loop: error_velo = tarVelo - veloMeas,
- *                              tarAccel = PID_velo.run.
- *              6. pitchOffset = tarAccel * accel2pitchK
- *                 (given to the inner loop next call to updatePitch).
- *
- * @param[in]   b   Pointer to the Balancer_t object.
- *
- * @returns     ---
- */
+// Alle 49 ms: Ziel bei <= 120 mm erfassen, dann auf a_dSP (100 mm) regeln.
+// Die Obergrenze gilt auch waehrend der Fahrt, vor jeder Filterung.
 static void BalancerUpdateDist(Balancer_t *b)
 {
-    /* ----- 1. TOF read ----- */
-    if (!TOF_read_distance_task(b->pTOF)) return;
-
-    uint16_t rawDist = b->pTOF->distanceFromTOF;
-
-    /* TOF switch */
-    bool tofValid = (rawDist != TOF_VL53L0X_OUT_OF_RANGE) &&
-                    ((float)rawDist > b->ParamValue[a_distBlind]);
-
-    float dist;
-    float distanceVelo;
-
-    if (tofValid) {
-        dist = MeanVALrun(&b->LPF_dist, (float)rawDist);
-
-        /* First valid reading: seed prevDist + motor positions, skip output */
-        if (b->prevDist == 0.0f) {
-            b->prevDist = dist;
-            b->prevPosL = (int16_t)StepperGetPos(b->pStepL);
-            b->prevPosR = (int16_t)StepperGetPos(b->pStepR);
-            return;
-        }
-
-        distanceVelo = (b->prevDist - dist) / TA_OUTER;
-        b->prevDist  = dist;
-    } else {
-        /* Freeze: hold last filtered dist, zero velocity, bleed integrals */
-        dist         = b->prevDist;
-        distanceVelo = 0.0f;
-        PIDclear(&b->PID_velo);
+    TOFSensor_t *tof = b->pTOF;
+    if (!(b->devMask & DevTOF1) || !TOF_read_distance_task(tof))
+    {
+        tof->distanceFromTOF = TOF_VL53L0X_OUT_OF_RANGE;
+        ResetObjectFollow(b);
+        return;
     }
+    // Ein fehlendes Sample tolerieren, aber nie mit alten Werten weiterintegrieren.
+    if (tof->TOF_measuringage != 0)
+    {
+        if (tof->TOF_measuringage >= 2)
+        {
+            tof->distanceFromTOF = TOF_VL53L0X_OUT_OF_RANGE;
+            ResetObjectFollow(b);
+        }
+        return;
+    }
+    uint16_t rawDist = tof->distanceFromTOF;
+    if (rawDist > FOLLOW_MAX_MM || rawDist <= b->ParamValue[a_distBlind])
+    {
+        ResetObjectFollow(b);
+        return;
+    }
+
+    // Die Startlage wird vor der Freigabe in LearnTick geprueft.
+    // Danach gelten die gleichen Erfassungsbedingungen wie bei DistCtrl,
+    // mit zusaetzlicher Untergrenze fuer die automatische Testfahrt.
+    if (b->TaskMode == M_LearnDistCtrl && rawDist < LEARN_NEAR_MM - 5)
+    {
+        ResetObjectFollow(b);
+        return;
+    }
+    bool first = !b->followingObject;
+    // Eine feste 95-mm-Grenze wuerde bei der Lernfahrt nach 65 mm
+    // jeden Vorlauf loeschen. Hier zaehlt der aktuelle Rampensollwert.
+    bool reverse = b->TaskMode == M_LearnDistCtrl
+                 ? rawDist < b->distSetpoint : rawDist < FOLLOW_REVERSE_MM;
+    // Beim Eintritt in den Nahbereich sofort den Rohwert verwenden.
+    // Auch beim Erreichen des Sollabstands keine alte Fahrvorgabe halten.
+    float errorRaw = (float)rawDist - b->distSetpoint;
+    bool crossed = (b->prevDist - b->distSetpoint) * errorRaw <= 0.0f;
+    if (first || reverse || crossed)
+    {
+        b->LPF_dist.sto_mw = b->prevDist = (float)rawDist;
+        PIDclear(&b->PID_dist);
+        b->PID_dist.InpOld = errorRaw;
+    }
+
+    float dist = (first || reverse || crossed) ? (float)rawDist : MeanVALrun(&b->LPF_dist, (float)rawDist);
+    b->prevDist = dist;
 
     /* ----- 2. Outer loop: distance error to target velocity ----- */
     float error_dist = dist - b->distSetpoint;
-    b->tarVelo = PID.run(&b->PID_dist, error_dist);
+    // Langsamere aeussere Schleife gibt der Neigungsregelung Zeit zum Bremsen.
+    b->tarVelo = 0.40f * PID.run(&b->PID_dist, error_dist);
 
-    /* Velocity clamp */
-    float vMax = b->ParamValue[a_vMax];
-    if (b->tarVelo >  vMax) b->tarVelo =  vMax;
-    if (b->tarVelo < -vMax) b->tarVelo = -vMax;
-
-
-
-
-    /* ----- 3. Velocity measurement ----- */
+    // Bremsweg begrenzen, damit die Rampe vor dem Ziel zur Ruhe kommen kann.
+    float vMax = fminf(fabsf(b->ParamValue[a_vMax]), DRIVE_SPEED_MM_S);
+    // Zwei aeussere Takte fuer Messalter und naechste Korrektur reservieren.
+    // Restweg = v * Reaktionszeit + v^2 / (2 * a). Bei 100 mm ist v = 0.
+    float reserve = DRIVE_ACCEL_MM_S2 * (2.0f * TA_OUTER);
+    float brakeLimit = sqrtf(reserve * reserve + 2.0f * DRIVE_ACCEL_MM_S2 * fabsf(errorRaw)) - reserve;
+    if (brakeLimit < 0.0f) brakeLimit = 0.0f;
+    float limit = fminf(vMax, brakeLimit);
+    b->tarVelo = LimitDrive(b->tarVelo, limit);
 
     int16_t curPosL = (int16_t)StepperGetPos(b->pStepL);
     int16_t curPosR = (int16_t)StepperGetPos(b->pStepR);
 
-    b->veloL = (float)(curPosL - b->prevPosL) * STEP_TO_MM_S;
-    b->veloR = (float)(curPosR - b->prevPosR) * STEP_TO_MM_S;
-
+    // Schon beim ersten Messwert regeln, auch wenn er unter 95 mm liegt.
+    // Ohne vorigen Positionswert ist noch keine Radgeschwindigkeit bekannt.
+    if (first)
+    {
+        // Die bisherige Haltekorrektur darf die erste Rampe nicht aufheben.
+        b->PID_phi.ISUM = 0.0f;
+        b->prevDrivePitch = b->pIMU->pitch;
+        b->followingObject = true;
+        b->prevPosL = curPosL;
+        b->prevPosR = curPosR;
+    }
+    // Nur Radpositionen verwenden: Ein bewegtes Objekt veraendert den
+    // TOF-Abstand auch bei stillstehenden Raedern. Ueberlauf modulo 16 Bit.
+    b->veloL = (int16_t)(curPosL - b->prevPosL) * STEP_TO_MM_S;
+    b->veloR = (int16_t)(curPosR - b->prevPosR) * STEP_TO_MM_S;
     b->prevPosL = curPosL;
     b->prevPosR = curPosR;
+    b->veloMeas = 0.5f * (b->veloL + b->veloR);
 
-    float translationVeloMean = 0.5f * (b->veloL + b->veloR);
+    // 49 ms: Drehzahlschwankungen der abwechselnd angesteuerten Raeder
+    // filtern. Die Rohwerte fuer die Wegdiagnose bleiben unveraendert.
+    if (b->TaskMode == M_LearnDistCtrl) vMax = fminf(vMax, 50.0f);
+    // Beim Kippen bewegt sich die Achse unter dem Schwerpunkt. Den
+    // relativen Weg mit der Winkelaenderung naeherungsweise ausgleichen.
+    // 150 mm sind eine Schaetzung der Schwerpunktshoehe ueber der Achse.
+    float pitchDelta = b->pIMU->pitch - b->prevDrivePitch;
+    b->prevDrivePitch = b->pIMU->pitch;
+    float centerSpeed = b->veloMeas + 150.0f * pitchDelta / TA_OUTER;
+    // Eine kleine konstante Neigung erzeugt bei g * pitch einen bleibenden
+    // Geschwindigkeitsfehler. Nur den langsamen Anteil des Modellfehlers
+    // nachfuehren. Die Korrektur bleibt fluechtig und wird bei Zielverlust geloescht.
+    const float biasLimit = DRIVE_BIAS_LIMIT_RAD; // 1.72 Grad, keine Aenderung der Sturzgrenze
+    float innovation = centerSpeed - b->driveSpeed;
+    if (!first && fabsf(b->pIMU->pitch) < 0.05f && fabsf(b->driveSpeed) < vMax)
+    {
+        b->driveBias = LimitDrive(b->driveBias - 0.00009f * LimitDrive(innovation, 25.0f), biasLimit);
+    }
+    b->driveSpeed += (TA_OUTER / (0.14f + TA_OUTER)) * innovation;
+    b->driveSpeed = LimitDrive(b->driveSpeed, vMax);
+    // Bei bleibendem Abstandfehler nicht schneller als die Lernrampe
+    // anfordern. Die Balancekorrektur behaelt ihre Bewegungsreserve.
+    float targetLimit = b->TaskMode == M_LearnDistCtrl ? fminf(vMax, b->learnSpeedLimit) : vMax;
+    b->tarVelo = LimitDrive(b->tarVelo, targetLimit);
 
-    /* switch: pick the source with larger magnitude */
-    b->veloMeas = (fabsf(translationVeloMean) >= fabsf(distanceVelo))
-                  ? translationVeloMean
-                  : distanceVelo;
-
-    /* ----- 4. Middle loop: velocity error to target acceleration ----- */
-    float error_velo = b->tarVelo - b->veloMeas;
-    float tarAccel   = PID.run(&b->PID_velo, error_velo);
-
-    b->pitchOffset = tarAccel * b->accel2pitchK;
+    // Aus dem Geschwindigkeitsfehler eine Sollneigung statt direkter
+    // Radschritte bilden. Auch am Ziel (tarVelo = 0) aktiv abbremsen.
+    float speedError = b->tarVelo - b->driveSpeed;
+    float trim = PID.run(&b->PID_velo, speedError);
+    b->driveRequest = (speedError + trim) * 0.00038f;
+    if (reverse && b->driveSpeed >= 0.0f && b->driveRequest > 0.0f)
+        b->driveRequest = 0.0f;
 }
 
 
@@ -883,23 +999,50 @@ static void applyParams(Balancer_t *b) {
 	         b->ParamValue[a_dKP], b->ParamValue[a_dKI],
 	         b->ParamValue[a_dKD], TA_OUTER);
 	b->distSetpoint = b->ParamValue[a_dSP];
-	MeanVALclr(&b->LPF_dist, b->ParamValue[a_dLPF]);
+    // Parameterwechsel darf den Abstand nicht auf 0 mm springen lassen.
+    b->LPF_dist.weight = b->ParamValue[a_dLPF];
 
 	PID.init(&b->PID_velo,
 	         b->ParamValue[a_vKP], b->ParamValue[a_vKI],
 	         b->ParamValue[a_vKD], TA_OUTER);
-	b->accel2pitchK = b->ParamValue[a_a2p];
 
 	/* Clamp hardware low pass index to valid range 0–6 */
 	if (b->ParamValue[a_HwLP] < 0) b->ParamValue[a_HwLP] = 0;
 	if (b->ParamValue[a_HwLP] > 6) b->ParamValue[a_HwLP] = 6;
 	b->pIMU->LowPassFilt = tableLPFValue[(uint8_t)b->ParamValue[a_HwLP]];
-	mpuSetLpFilt(b->pIMU);
+    // Dieselbe Bandbreite wie beim Eintritt in den Abstandsmodus.
+    if (IsDistanceMode(b->TaskMode) && b->pIMU->LowPassFilt > LPBW_44)
+        b->pIMU->LowPassFilt = LPBW_44;
+    mpuSetLpFilt(b->pIMU);
 
 	/* Clamp route number */
 	if (b->ParamValue[a_Cour] < 0) b->ParamValue[a_Cour] = 0;
 	/* TODO: clamp to routeNumMax-1 when route.h is integrated */
 	b->routeNum = (uint8_t)b->ParamValue[a_Cour];
+}
+
+static int oldButtPos;
+static int modif;
+
+/* Leave the active mode without resetting device discovery or tuning. */
+void BalancerReturnToMenu(Balancer_t *b)
+{
+    b->TaskMode = M_CheckI2cSlaves;
+    if ((b->devMask & (DevStepL | DevStepR)) == (DevStepL | DevStepR))
+    {
+        StepperSoftStop(b->pStepL);
+        StepperSoftStop(b->pStepR);
+        StepperIHold(b, false);
+    }
+    b->stepLenable = b->stepRenable = false;
+    b->activeMove = false;
+    b->resetStepL = b->resetStepR = true;
+    b->RunInit = false;
+    b->DispInit = 0;
+    b->rampRot = 0.0f;
+    ResetObjectFollow(b);
+    b->ParamValue[a_MODE] = 0;
+    oldButtPos = modif = 0;
 }
 
 /**
@@ -925,8 +1068,6 @@ static void applyParams(Balancer_t *b) {
  */
 static void BalancerParamEdit(Balancer_t *b) {
 	int ButtPos;
-	static int oldButtPos = 0;
-	static int modif = 0;          // index of currently selected parameter
 	const int yLine = 14;
 	char strT[32];
 
@@ -934,7 +1075,9 @@ static void BalancerParamEdit(Balancer_t *b) {
 
 	// Button press: cycle to next parameter
 	if (getRotaryPushButton()) {
-		if (++modif >= PARAM_COUNT) {
+		// Den festen 100-mm-Sollabstand im Parametereditor ueberspringen.
+        if (++modif == a_dSP) ++modif;
+        if (modif >= PARAM_COUNT) {
 			modif = 0;
 		}
 
@@ -942,11 +1085,7 @@ static void BalancerParamEdit(Balancer_t *b) {
 		if ((modif > 0) && (b->ParamValue[a_MODE] > 0)) {
 		    b->TaskMode = (TaskModus)b->ParamValue[a_MODE];
 		    b->RunInit  = true;
-		    b->pitchOffset = 0.0f;
-		    b->tarVelo     = 0.0f;
-		    PIDclear(&b->PID_dist);
-		    PIDclear(&b->PID_velo);
-		    b->ParamValue[a_MODE] = 0;
+            ResetObjectFollow(b);
 		}
 		tftSetColor(tft_RED, tft_BLACK);
 		// Display current parameter name and value

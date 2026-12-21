@@ -162,8 +162,7 @@ int8_t mpuInit(MPU6050_t* sensor, I2C_TypeDef* i2cBus, uint8_t i2cAddr, MPUfscal
 	//TF for (int8_t i = step; i < 0; i++) {
 
 		switch (step) {
-		case -3:		// increase CLK Speed for I2C up to  1000kHz
-			i2cSetClkSpd(sensor->i2c, I2C_CLOCK_1Mz); //set I2C Clock 1Mz
+		case -3:        // Keep the shared bus clock configured at startup.
 			step = -2;
 			break;
 
@@ -399,7 +398,8 @@ int16_t mpuGetPitch(MPU6050_t* sensor)
 	uint8_t readBuffer[14];
 	if (sensor->accel_range != (uint8_t) MPU_DISABLE )
 	{
-		i2cBurstRegRead(sensor->i2c, sensor->i2c_address, MPU6050_AccXYZ,readBuffer, 14);
+		i2c_return = i2cBurstRegRead(sensor->i2c, sensor->i2c_address, MPU6050_AccXYZ, readBuffer, 14);
+        if (i2c_return != I2C_OK) return i2c_return;
 		sensor->accel_raw[0] = (readBuffer[0]<<8) + readBuffer[1];
 		sensor->accel_raw[1] = (readBuffer[2]<<8) + readBuffer[3];
 		sensor->accel_raw[2] = (readBuffer[4]<<8) + readBuffer[5];

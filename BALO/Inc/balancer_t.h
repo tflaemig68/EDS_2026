@@ -35,7 +35,9 @@
  ******************************************************************************
  */
 
-#define SW_Version "DHBW Bala-V2.1"
+#define SW_Version "Bala-V2.41"
+#define TOF_DISPLAY_MAX_MM 999U
+#define DISPLAY_FOOTER_Y 110
 
 /* ----------- Standard and project includes ----------- */
 /**
@@ -74,6 +76,8 @@
  * @name    Sample-time constants in seconds (used by PID.init)
  * @{
  */
+// Gemeinsame Grenze fuer Nullpunktabgleich und Saettigungsdiagnose [rad].
+#define DRIVE_BIAS_LIMIT_RAD 0.030f
 #define TA_INNER ((float)bala.StepTaskTick   * 1e-3f)   //!< 0.007 s
 #define TA_OUTER ((float)bala.DistCtrlTaskTick*1e-3f)  //!< 0.049 s
 /** @} */
@@ -93,15 +97,26 @@
 typedef enum
 {
     M_InitBat = 0,   	//!< Initial battery / startup screen
-    M_DispMpuData,      //!< Live numeric display of MPU accel data (1)
-    M_DispTofData,      //!< Live display of TOF distance (2)
+    M_DispMpuData,      //!< Numeric TOF and MPU data (1)
+    M_DispTofData,      //!< TOF distance and MPU pitch scope (2)
     M_CheckI2cSlaves,   //!< Scan I2C buses, init found slaves (3)
     M_StepFollowPitch,  //!< Open-loop: stepper follows pitch (4)
     M_3DGinit,          //!< Reserved / 3D-gyro init placeholder (5)
     M_Bala,             //!< Pitch closed-loop balancing (6)
     M_DistCtrl,         //!< NEW cascaded distance control mode (7)
-	M_IDLE				// pitch is out of control Balancer set tio IDLE
+    M_IDLE,             //!< Stillstand nach Sturz
+    M_LearnDistCtrl     //!< Nur ueber das Startmenue, bisherige IDs bleiben erhalten
 } TaskModus;
+
+// Gemeinsame Grenzen fuer Startfreigabe und Sollprofil des Lernlaufs [mm].
+enum { LEARN_MID_MM = 90, LEARN_SPAN_MM = 25,
+       LEARN_NEAR_MM = LEARN_MID_MM - LEARN_SPAN_MM,
+       LEARN_FAR_MM = LEARN_MID_MM + LEARN_SPAN_MM };
+
+static inline bool IsDistanceMode(TaskModus mode)
+{
+    return mode == M_DistCtrl || mode == M_LearnDistCtrl;
+}
 
 /* ============================================================================
  *  Parameter index enumeration (rotary-encoder editable parameters)
@@ -148,8 +163,8 @@ typedef enum {
     a_vKI,          //!< PID_velo integral gain
     a_vKD,          //!< PID_velo derivative gain
     a_vMax,         //!< Velocity clamp [mm/s]
-    a_a2p,          //!< Accel-to-pitch gain (translation -> pitch ref)
-    a_pClamp        //!< Variable pitch clamp [rad]; replaces fixed PITCH_CLAMP
+    a_pitchAccel,          //!< Wheel acceleration per radian [mm/s^2/rad]
+    a_pClamp        //!< Pitch limit for wheel acceleration [rad]
 } ParamIdx;
 
 /* ============================================================================
@@ -191,20 +206,24 @@ struct Balancer {
 	/* ---------- Control Objects (composed by value) ---------- */
     PIDContr_t PID_phi;    	//!< Inner loop: pitch -> stepper position
     PIDContr_t PID_dist;  	//!< Outer loop: distance -> target velocity
-    PIDContr_t PID_velo;   	//!< Middle loop: velocity -> target accel
+    PIDContr_t PID_velo;   	//!< Wheel-speed feedback correction [mm/s]
     MeanVal_t LPF_dist;   	//!< Lowpass filter on TOF distance
 
 	/* ---------- Operating variables/stated/modes ---------- */
-	float pitchOffset;		//!< Output of velocity loop [rad]; subtracted from measured pitch to form error_phi (i.e. acts as the pitch setpoint)
-	float distSetpoint;		//!< Target distance [mm]
+    float driveSpeed;       //!< Geschaetzte Fahrgeschwindigkeit [mm/s]
+    float driveRequest;     //!< Sollneigung aus Geschwindigkeitsfehler [rad]
+    float pendingLeft;      //!< Travel since last left command [microsteps]
+    float pendingRight;     //!< Travel since last right command [microsteps]
+    bool followingObject;    //!< Objekt im gueltigen Messbereich bis 120 mm
+    float distSetpoint;		//!< Target distance [mm]
 	float tarVelo;          //!< Clamped target velocity [mm/s] (PID_dist out)
-	float veloMeas;         //!< Selected velocity measurement [mm/s]
-	float prevDist;         //!< Previous filtered dist for derivative
+	float veloMeas;         //!< Mean stepper velocity [mm/s]
+	float prevDist;         //!< Previous filtered distance
 	float veloL;            //!< Left wheel velocity [mm/s]
 	float veloR;            //!< Right wheel velocity [mm/s]
 	int16_t prevPosL;       //!< Previous left  motor position [steps]
 	int16_t prevPosR;       //!< Previous right motor position [steps]
-	float accel2pitchK;     //!< Conversion gain accel -> pitch ref
+
 	float incRot;
 	float rampRot;
 	float tarPosL;
@@ -223,6 +242,7 @@ struct Balancer {
 	uint8_t  motionVar;
 	int16_t  posMotL;
 	int16_t  posMotR;
+	TaskModus resumeMode;     //!< Balance mode to resume after a fall
 	TaskModus TaskMode;		//!< Current top-level task mode
 	uint8_t devMask;		//!< Bit field of detected I2C devices
 	bool RunInit;
@@ -237,15 +257,21 @@ struct Balancer {
 	uint32_t DispTaskTick;			//!< Display refresh tick
 	uint32_t DistCtrlTaskTick; 		//!< Outer (distance) control loop tick
 
+    float learnSpeedLimit;  //!< Geschwindigkeit der aktuellen Lernrampe [mm/s]
+    float driveBias;        //!< Langsamer Abgleich Neigung zu Radbewegung [rad]
+    float prevDrivePitch;   //!< MPU-Winkel beim letzten frischen TOF-Wert [rad]
+    float drivePitch;       //!< Begrenzter Neigungssollwert zum Beschleunigen [rad]
+
 	/* ---------- Methods ---------- */
 	void (*init) (Balancer_t *b);			//!< Reset state + load defaults
 	void (*checkPitch) (Balancer_t *b);		//!< Inner balance loop task
     void (*updatePitch) (Balancer_t *b);	//!< Inner balance loop task
+    void (*followPitch) (Balancer_t *b);	//!< Open-loop pitch to motor position
     void (*updateDist) (Balancer_t *b);		//!< Outer distance loop task
     void (*updateDisplay)(Balancer_t *b);	//!< Refresh TFT data area
     void (*Scope) (Balancer_t *b);			//!< Display 2 Channel Scope
     void (*paramEdit) (Balancer_t *b);		//!< Use rotary encoder
-    void (*DispAlphaNumMPU)(Balancer_t *b); //!< IMU display
+    void (*DispAlphaNumMPU)(Balancer_t *b, void (*sample)(Balancer_t *)); //!< IMU display
 
 };
 
@@ -255,6 +281,8 @@ struct Balancer {
  *          Balancer_t by BalancerCreate() to wire up the method table.
  */
 extern const Balancer_t bala;
+void BalancerConfigurePitch(Balancer_t *b);
+void BalancerReturnToMenu(Balancer_t *b);
 
 
 /**

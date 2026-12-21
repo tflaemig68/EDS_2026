@@ -1,13 +1,15 @@
 /**
  *      i2cAMIS.h
  * 
- *      @file i2cAMIS.h provides the methods to control a stepper via the `AMIS-30624`
+ *      @file i2cAMIS.h provides the methods to control a stepper via TMC222 or AMIS-30624
  *      @author: Stefan Heinrich, Dennis Lotz
  *      Created on: Dez. 05, 2023
  */
 
 #ifndef I2CAMIS_H_
 #define I2CAMIS_H_
+
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,11 +60,19 @@ typedef struct {
   void (*set)(Stepper_t*, I2C_TypeDef*);
 } i2cParameter_t;
 
+enum {
+    STEPPER_IC_UNKNOWN = 0,
+    STEPPER_IC_TMC222 = 1,
+    STEPPER_IC_AMIS30624 = 2
+};
+
 struct Stepper {	
   i2cParameter_t i2cBus;
   uint8Parameter_t i2cAddress;
+  uint8Parameter_t icType;  // Aus den Statusantworten ermittelt, nur lesbar
   uint8Parameter_t iRun;
-  uint8Parameter_t iHold;
+  uint8Parameter_t iHold;    // Aktueller Registerwert
+  uint8_t iHoldOn;           // Sollwert aus StepperInit, bleibt beim Abschalten erhalten
   uint8Parameter_t vMin;
   uint8Parameter_t vMax;
   uint8Parameter_t stepMode;
@@ -80,15 +90,17 @@ struct Stepper {
  };
 
 
-void StepperInit(Stepper_t* stepper, I2C_TypeDef* i2cBus, uint8_t i2cAddress, uint8_t iRun, uint8_t iHold, uint8_t vMin, uint8_t vMax, uint8_t stepMode, uint8_t rotationDirection, uint8_t acceleration, uint16_t securePosition);
+bool StepperInit(Stepper_t* stepper, I2C_TypeDef* i2cBus, uint8_t i2cAddress, uint8_t iRun, uint8_t iHold, uint8_t vMin, uint8_t vMax, uint8_t stepMode, uint8_t rotationDirection, uint8_t acceleration, uint16_t securePosition);
+// TMC222: NULL bei fehlerfreiem Status, sonst Diagnose fuer die Anzeige.
+const char *StepperTmcFault(Stepper_t *motor);
 void StepperSetPos(Stepper_t* stepper, int16_t value);
 int16_t StepperGetPos(Stepper_t* stepper);
 void StepperSoftStop(Stepper_t*);
 void StepperHardStop(Stepper_t*);
-void StepperResetPosition(Stepper_t* stepper);
+bool StepperResetPosition(Stepper_t* stepper);
 void StepperResetToDefault(Stepper_t*);
 void StepperGoToSecurePosition(Stepper_t*);
-void StepperSetDualPosition(Stepper_t*, uint16_t, uint16_t);
+bool StepperSetDualPosition(Stepper_t*, uint16_t, uint16_t);
 int16_t StepperGetTargetPosition(Stepper_t*);
 uint16_t StepperMaxGetRPM(Stepper_t*);
 

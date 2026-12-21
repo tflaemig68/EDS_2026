@@ -79,6 +79,9 @@ TOF_ADDR_t TOF_address_used = TOF_ADDR_NONE; // TOF sensor address, initially se
 I2C_TypeDef *TOF_i2c;  // Pointer to the I2C peripheral (e.g., I2C1, I2C2)
 
 // TOF stop variable for register store value (used to store certain register values temporarily)
+/* Bound sensor readiness polling even when the device keeps returning zero. */
+#define TOF_INIT_MAX_POLLS 1000U
+
 static uint8_t TOF_stop_variable = 0;
 
 // Flag for continuous mode (Indicates if the sensor is in continuous measurement mode)
@@ -361,10 +364,13 @@ bool TOF_get_spad_info_from_nvm(TOFSensor_t* TOFSENS, uint8_t * count, bool * ty
 	data = 0;
 	I2C_RETURN_CODE_t i2c_return;
 
-	do
-		{
-			i2c_return = i2cBurstRegRead(TOF_i2c, TOF_address_used,	TOF_REG_INTERNAL_CONFIG_0x83, &data, 1);
-		} while (i2c_return == I2C_OK && data == 0x00);
+    unsigned remaining = TOF_INIT_MAX_POLLS;
+    do
+    {
+        i2c_return = i2cBurstRegRead(TOF_i2c, TOF_address_used, TOF_REG_INTERNAL_CONFIG_0x83, &data, 1);
+        if (i2c_return != I2C_OK) return false;
+    } while (!data && --remaining);
+    if (!data) return false;
 
 	i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_INTERNAL_CONFIG_0x83, 0x01);
 	i2cReadByteFromSlaveReg(TOF_i2c, TOF_address_used, 0x92, &tmp);
@@ -682,22 +688,14 @@ bool TOF_perform_single_ref_calibration(TOFSensor_t* TOFSENS, TOF_calibration_ty
         return false;
     }
 
-    /* Wait for interrupt */
-
-
-
     uint8_t interrupt_status = 0;
-    do {		//Funktion in welcher der MCAL Fehler auftritt //ToDo i2cReadByteFromSlaveReg durch i2cBurstRegRead ersetzen
-
-        //success = i2cReadByteFromSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_RESULT_INTERRUPT_STATUS, &interrupt_status);
-        success = i2cBurstRegRead(TOF_i2c, TOF_address_used, TOF_REG_RESULT_INTERRUPT_STATUS, &interrupt_status, 1);
-    } while ((interrupt_status & 0x07) == 0);
-
-    //} while (success == I2C_OK && ((interrupt_status & 0x07) == 0));
-    if (success != I2C_OK)
+    unsigned remaining = TOF_INIT_MAX_POLLS;
+    do
     {
-        return false;
-    }
+        success = i2cBurstRegRead(TOF_i2c, TOF_address_used, TOF_REG_RESULT_INTERRUPT_STATUS, &interrupt_status, 1);
+        if (success != I2C_OK) return false;
+    } while (!(interrupt_status & 0x07) && --remaining);
+    if (!(interrupt_status & 0x07)) return false;
 
     success = i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSTEM_INTERRUPT_CLEAR, 0x01);
     if (success != I2C_OK)
@@ -1281,7 +1279,7 @@ bool TOF_read_distance_task(TOFSensor_t* TOFSENS)
 
 		taskdistance = (readBuffer[0] << 8) + readBuffer[1];
 
-		TOFSENS->measuredRange = (uint32_t)readBuffer;
+		TOFSENS->measuredRange = taskdistance;
 
 		i2c_return = i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSTEM_INTERRUPT_CLEAR, 0x01);
 		if (i2c_return != I2C_OK)
@@ -1297,6 +1295,14 @@ bool TOF_read_distance_task(TOFSensor_t* TOFSENS)
 
 		TOFSENS->distanceFromTOF = taskdistance;
 
+
+        // Im kontinuierlichen Betrieb startet der VL53L0X selbst die
+        // naechste Messung. Kein Umschalten auf Einzelmessung im Motortakt.
+        if (TOF_continuous_mode)
+        {
+            TOFSENS->TOF_measuringage = 0;
+            return true;
+        }
 
 		//Successfull Measurement start new one
 		i2c_return = i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_POWER_MANAGEMENT_GO1_POWER_FORCE, 0x01);
