@@ -19,17 +19,10 @@
 #define routeNumMax 2
 #define routeStepMax 5
 
-int16_t routeNum = 0;
-int16_t routeStep = 0;
-float posTol = 0, rotTol = 50;
-//const float incRotMax = 18;
-
-/*
- * Rot
- */
-
-
-int16_t route[routeNumMax][routeStepMax][2] =
+// EDS_2024, BALi V1.3b (409a9e4). Laufzeitdaten liegen in Balancer_t.
+// Spalten: Translation und Differenz rechts minus links in Mikroschritten.
+#define ROUTE_ROT_TOL 50
+static const int16_t route[routeNumMax][routeStepMax][2] =
 {
 	{		// route 1
 			{ 000, 000 },

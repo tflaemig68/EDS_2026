@@ -48,6 +48,8 @@ static void LearnLoad(Balancer_t *b)
     }
 }
 
+// V3.8: Schreibpfad fuer die Dauer der Diagnose nicht mitbauen.
+#if 0
 static bool LearnSave(const LearnParams *p)
 {
     if (!learnSlot || (uintptr_t)learnSlot >= (uintptr_t)__learn_end ||
@@ -92,3 +94,4 @@ static bool LearnSave(const LearnParams *p)
     FLASH->ACR = acr;
     return ok;
 }
+#endif

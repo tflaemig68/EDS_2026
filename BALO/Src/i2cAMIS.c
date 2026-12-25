@@ -465,6 +465,15 @@ uint8_t getAccelShape(Stepper_t* stepper)
  */
 int16_t StepperGetPos(Stepper_t* stepper)
 {
+    int16_t actual;
+    if (StepperReadPos(stepper, &actual)) return actual;
+    return stepper->position.value;
+}
+
+// Fuer Regler, die eine frische Position benoetigen. Bei I2C-Fehler
+// darf kein vorheriger SetPosition-Sollwert als Messung eingehen.
+bool StepperReadPos(Stepper_t *stepper, int16_t *actual)
+{
     uint8_t data[3];
     uint8_t cmd = 0xFC;
     I2C_TypeDef *bus = stepper->i2cBus.i2c;
@@ -473,9 +482,11 @@ int16_t StepperGetPos(Stepper_t* stepper)
     if (i2cBurstWrite(bus, addr, &cmd, 1) == I2C_OK &&
         i2cBurstRead(bus, addr, data, 3) == I2C_OK && data[0] == (0x80U | addr))
     {
-        stepper->position.value = (int16_t)(((uint16_t)data[1] << 8) | data[2]);
+        *actual = (int16_t)(((uint16_t)data[1] << 8) | data[2]);
+        stepper->position.value = *actual;
+        return true;
     }
-    return stepper->position.value;
+    return false;
 }
 
 /**
@@ -491,9 +502,9 @@ int16_t StepperGetPos(Stepper_t* stepper)
  *
  * @param Stepper_t* stepper - the stepper to set the position
  * @param int step - the step the stepper shall go to - for more information view data sheet 
- * @returns void
+ * @returns true wenn der I2C-Schreibzugriff erfolgreich war.
  */
-void StepperSetPos(Stepper_t* stepper, int16_t value)
+bool StepperSetPos(Stepper_t* stepper, int16_t value)
 { // was setPosition
 	// it takes at 100KHz I2C Clock 1,18ms
 	stepper->position.value = value;
@@ -508,7 +519,8 @@ void StepperSetPos(Stepper_t* stepper, int16_t value)
 	data[2] = 0xFF; 		// third byte is 0xFF
 	data[3] = (uint8_t) (stepper->position.value >> 8); 						// forth byte is the first 8 bits of the data
 	data[4] = (uint8_t) (stepper->position.value & 0b0000000011111111); 		// fifth byte is the last 8 bits of the data
-	i2cBurstWrite(i2c, Addr, data, 5); 	// send the data to the stepper
+	// V3.8: fehlgeschlagene Zielbefehle im Diagnoselauf erkennen.
+    return i2cBurstWrite(i2c, Addr, data, 5) == I2C_OK;
 }
 
 /**

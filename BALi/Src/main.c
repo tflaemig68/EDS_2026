@@ -200,6 +200,7 @@ static const struct {
     { M_DispMpuData,     "TOF-MPU-Werte",     DevMPU1 | DevTOF1 },
     { M_StepFollowPitch, "M_StepFollowPitch", BALANCE_DEVICES },
     { M_Bala,            "M_Bala",            BALANCE_DEVICES },
+    { M_FollowRoute,     "M_followRoute",     BALANCE_DEVICES },
     { M_DistCtrl,        "M_DistCtrl",        BALANCE_DEVICES | DevTOF1 },
     { M_LearnDistCtrl,   "M_LearnDistCtrl",   BALANCE_DEVICES | DevTOF1 }
 };
@@ -218,7 +219,8 @@ static bool ModeAvailable(TaskModus mode, uint8_t devices)
 }
 
 // SmallFont: 8 x 12 Pixel. Kopf- und Fusszeile gehoeren updateDisplay().
-enum { MENU_TITLE_Y = 13, MENU_FIRST_Y = 25, MENU_ROW_HEIGHT = 12,
+// Sieben Zeilen plus Bedienhinweis zwischen den beiden Statuszeilen.
+enum { MENU_FIRST_Y = 13, MENU_ROW_HEIGHT = 12,
        MENU_HINT_Y = DISPLAY_FOOTER_Y - 13 };
 _Static_assert(MENU_FIRST_Y + MODE_COUNT * MENU_ROW_HEIGHT <= MENU_HINT_Y,
                "Menu entries overlap the status area");
@@ -237,8 +239,7 @@ static TaskModus SelectMode(uint8_t devices)
         // Deshalb zuerst Statuszeilen und erst danach das Menue zeichnen.
         bala.updateDisplay(&BALA);
         systickSetTicktime(&BALA.DispTaskTick, bala.DispTaskTick);
-        tftSetColor(tftColor565(135, 206, 250), tft_BLACK);
-        tftPrint("Modus waehlen", 0, MENU_TITLE_Y, 0);
+        tftSetColor(MENU_TEXT_COLOR, tft_BLACK);
         count = 0;
         for (unsigned i = 0; i < MODE_COUNT; ++i)
         {
@@ -268,7 +269,7 @@ static TaskModus SelectMode(uint8_t devices)
     if (choice != selected)
     {
         // Die Statusausgabe hat zwischenzeitlich die Textfarbe gewechselt.
-        tftSetColor(tftColor565(135, 206, 250), tft_BLACK);
+        tftSetColor(MENU_TEXT_COLOR, tft_BLACK);
         if (selected >= 0) tftPrint(" ", 0, MENU_FIRST_Y + MENU_ROW_HEIGHT * selected, 0);
         tftPrint(">", 0, MENU_FIRST_Y + MENU_ROW_HEIGHT * choice, 0);
         selected = choice;
@@ -279,6 +280,7 @@ static TaskModus SelectMode(uint8_t devices)
     setRotaryPosition(0);
     tftSetColor(tft_GREEN, tft_BLACK);
     TaskModus mode = modes[available[selected]].mode;
+    if (mode == M_FollowRoute) return mode; // Bildschirmaufbau in BalancerDispRoute
     if (mode == M_DispMpuData)
     {
         // Kopf- und Fusszeile bleiben erhalten, nur die Menueeintraege entfernen.
@@ -312,7 +314,6 @@ static void SampleMpuValues(Balancer_t *b)
     if (mpuGetPitch(b->pIMU) == I2C_OK) lastMpuMs = now;
 }
 
-#define TOF_GRAPH_MAX_MM 500U
 enum { PITCH_LIMIT_DEG = 30, LEGEND_Y = 12, TOF_PLOT_Y = LEGEND_Y + 24,
        TOF_PLOT_HEIGHT = DISPLAY_FOOTER_Y - TOF_PLOT_Y };
 
@@ -356,6 +357,13 @@ static void InitPitchScope(Balancer_t *b)
 {
     drivePlotTick = 0;
     b->pTOF->distanceFromTOF = TOF_VL53L0X_OUT_OF_RANGE;
+    if (b->TaskMode == M_FollowRoute)
+    {
+        // Das Scope belegt alle Spalten zwischen Kopf- und Fusszeile.
+        Scope.init(&tofScope, 0, _TFTY / 2, _TFTY / 2 - ROUTE_LINE_HEIGHT,
+                   _TFTX - 1, tft_BLACK, tft_YELLOW, tft_CYAN);
+        return;
+    }
     Scope.init(&tofScope, 0, TOF_PLOT_Y + TOF_PLOT_HEIGHT / 2,
                TOF_PLOT_HEIGHT / 2, _TFTX - 1, tft_BLACK, tft_YELLOW, tft_CYAN);
     tftSetColor(tft_GREEN, tft_BLACK);
@@ -378,7 +386,7 @@ static void DrawPitchScope(Balancer_t *b)
     bool hasDistance = (b->devMask & DevTOF1) && tof->distanceFromTOF != TOF_VL53L0X_OUT_OF_RANGE;
     bool hasMpu = (b->devMask & DevMPU1) && isfinite(b->pIMU->pitch);
     if (!hasDistance && !hasMpu) return;
-    float distance = tof->distanceFromTOF * (2.0f / TOF_GRAPH_MAX_MM) - 1.0f;
+    float distance = TofScopeValue(tof->distanceFromTOF);
     float pitch = hasMpu ? b->pIMU->pitch / (PITCH_LIMIT_DEG * (float)_deg2rad) : 0.0f;
     /* Hide absent signals without drawing a false zero line. */
     tofScope.ColA = hasDistance ? tft_YELLOW : tft_BLACK;
@@ -553,24 +561,31 @@ int main(void)
         }
 #endif
         /* B1 returns to the existing menu only after startup has finished. */
-        if (checkBlueButtom() && I2cCheckResult == 0 && BALA.TaskMode != M_CheckI2cSlaves)
+        if (checkBlueButtom() && I2cCheckResult == 0)
         {
-            if (BALA.TaskMode == M_LearnDistCtrl)
+            // B1 am Ergebnisbildschirm sendet die letzte Messung erneut.
+            // Bei Abbruch zuerst Motoren stoppen, dann Teilfahrt ausgeben.
+            if (learn.resultPending)
+                LearnExport(&BALA);
+            else if (BALA.TaskMode != M_CheckI2cSlaves)
             {
-                (void)getRotaryPushButton();
-                LearnRestore(&BALA);
+                if (BALA.TaskMode == M_LearnDistCtrl)
+                    LearnFinish(&BALA, "Abbruch B1");
+                else
+                    BalancerReturnToMenu(&BALA);
+                measurementReady = false;
+                systickSetTicktime(&BALA.StepTaskTick, 0);
             }
-            BalancerReturnToMenu(&BALA);
-            measurementReady = false;
-            systickSetTicktime(&BALA.StepTaskTick, 0);
         }
 
-        if (BALA.TaskMode != M_LearnDistCtrl && BALA.TaskMode != M_DispTofData && BALA.TaskMode != M_CheckI2cSlaves &&
+        if (BALA.TaskMode != M_LearnDistCtrl && BALA.TaskMode != M_FollowRoute &&
+            BALA.TaskMode != M_DispTofData && BALA.TaskMode != M_CheckI2cSlaves &&
             (BALA.devMask & DevMPU1))
         {
             TaskModus previous = BALA.TaskMode;
             bala.paramEdit(&BALA);
-            if (BALA.TaskMode != previous && (BALA.TaskMode == M_LearnDistCtrl || !ModeAvailable(BALA.TaskMode, BALA.devMask)))
+            if (BALA.TaskMode != previous && (BALA.TaskMode == M_LearnDistCtrl ||
+                BALA.TaskMode == M_FollowRoute || !ModeAvailable(BALA.TaskMode, BALA.devMask)))
                 BALA.TaskMode = previous;
             if (BALA.TaskMode != previous)
             {
@@ -635,6 +650,21 @@ int main(void)
                         LearnPrepare(&BALA);
                         break;
                     }
+                    if (BALA.TaskMode == M_FollowRoute)
+                    {
+                        // Erst die Route waehlen. Keine Bewegung durch die Menueauswahl.
+                        BALA.motionVar = SELECT_ROUTE;
+                        BALA.DispInit = 0;
+                        BALA.RunInit = false;
+                        setRotaryPosition(BALA.routeNum);
+                        (void)getRotaryPushButton();
+                        setLED(BLUE);
+                        BALA.routeStartError = false;
+                        BALA.routeDisplayDirty = true;
+                        // Ersten Bildaufbau sofort in der DispTask anfordern.
+                        systickSetTicktime(&BALA.DispTaskTick, 0);
+                        break;
+                    }
                     bool drive = IsDriveMode(BALA.TaskMode);
                     if (drive) InitPitchScope(&BALA);
                     BALA.stepLenable = BALA.stepRenable = drive;
@@ -697,6 +727,19 @@ int main(void)
                     bala.updatePitch(&BALA);
                 }
                 break;
+                case M_FollowRoute:
+                {
+                    uint8_t previousPhase = BALA.motionVar;
+                    bala.followRoute(&BALA, measurementMs);
+                    // Der Schrittwechsel dauert nur 49 ms. Anfang und Ende
+                    // sofort in der DispTask zeigen, dazwischen alle 490 ms.
+                    if (BALA.TaskMode != M_FollowRoute || BALA.motionVar == SELECT_ROUTE) break;
+                    if (previousPhase == SELECT_ROUTE) InitPitchScope(&BALA);
+                    else UpdateDriveScope(&BALA); // wie FollowPitch alle 3 x 7 ms
+                    if (previousPhase != BALA.motionVar)
+                        systickSetTicktime(&BALA.DispTaskTick, 0);
+                    break;
+                }
                 case M_LearnDistCtrl:
                     LearnTick(&BALA);
                     break;
@@ -709,7 +752,7 @@ int main(void)
                     if (BALA.TaskMode == M_DistCtrl && isSystickExpired(BALA.DistCtrlTaskTick))
                     {
                     	systickSetTicktime(&BALA.DistCtrlTaskTick, bala.DistCtrlTaskTick);
-                        bala.updateDist(&BALA);
+                        bala.updateDist(&BALA, measurementMs);
                     }
                     if (BALA.TaskMode == M_DistCtrl) UpdateDriveScope(&BALA);
                 }
@@ -734,6 +777,10 @@ int main(void)
             if (menuVisible)
             {
                 bala.updateDisplay(&BALA);
+            }
+            else if (BALA.TaskMode == M_FollowRoute)
+            {
+                bala.dispRoute(&BALA);
             }
             else if (BALA.TaskMode == M_DispMpuData && measurementReady)
             {

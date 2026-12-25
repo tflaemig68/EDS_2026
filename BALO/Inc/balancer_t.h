@@ -35,9 +35,25 @@
  ******************************************************************************
  */
 
-#define SW_Version "Bala-V2.41"
+#define SW_Version "Bala-V3.14"
+
+// V3.14: Gemeinsame Radgeometrie fuer Regler und Diagnoseexport.
+#define WHEEL_CIRC_MM   375.0f                                  //!< wheel circumference [mm]
+#define STEPS_PER_REV   3200.0f                                 //!< 200 full steps x 16 microsteps
+#define STEP_MM         (WHEEL_CIRC_MM / STEPS_PER_REV)
 #define TOF_DISPLAY_MAX_MM 999U
+#define TOF_GRAPH_MAX_MM 500U
+
+// Gemeinsame TOF-Achse aller Scopes: +1 oben (0 mm), -1 unten (500 mm).
+static inline float TofScopeValue(unsigned distanceMm)
+{
+    return 1.0f - distanceMm * (2.0f / TOF_GRAPH_MAX_MM);
+}
+#define MENU_TEXT_COLOR tftColor565(135, 206, 250)
 #define DISPLAY_FOOTER_Y 110
+// Je eine Textzeile oben und unten fuer Routentitel und Restbalken.
+enum { ROUTE_LINE_HEIGHT = 12 };
+enum { SELECT_ROUTE, LOAD_STEP, TRACK_STEP };
 
 /* ----------- Standard and project includes ----------- */
 /**
@@ -105,7 +121,8 @@ typedef enum
     M_Bala,             //!< Pitch closed-loop balancing (6)
     M_DistCtrl,         //!< NEW cascaded distance control mode (7)
     M_IDLE,             //!< Stillstand nach Sturz
-    M_LearnDistCtrl     //!< Nur ueber das Startmenue, bisherige IDs bleiben erhalten
+    M_LearnDistCtrl,    //!< Nur ueber das Startmenue
+    M_FollowRoute       //!< BALi V1.3b, bestehende Modusnummern beibehalten
 } TaskModus;
 
 // Gemeinsame Grenzen fuer Startfreigabe und Sollprofil des Lernlaufs [mm].
@@ -174,6 +191,17 @@ typedef enum {
 /* Forward declaration so member function pointers can take Balancer_t* */
 typedef struct Balancer Balancer_t;
 
+// V3.8: Anteile der abwechselnden 14-ms-Befehle je Rad sammeln.
+// Die Differenz zum letzten Ziel wird erst beim naechsten Lesen gebildet.
+typedef struct {
+    float pid, integrated, unsent;
+    float p, i, d;  //!< V3.10: Stellanteile je Rad und Messintervall [Mikroschritte]
+    int16_t target, previous, delta, error;
+    uint8_t commands;
+    bool valid;
+} WheelDiag_t;
+#define DIAG_PITCH_RAD 0.00872664626f  // 0.5 Grad
+
 /**
  * @brief   Central aggregate object of the balancer features.
  *
@@ -210,10 +238,16 @@ struct Balancer {
     MeanVal_t LPF_dist;   	//!< Lowpass filter on TOF distance
 
 	/* ---------- Operating variables/stated/modes ---------- */
+    WheelDiag_t diagL, diagR;
+    PIDContr_t diagPitch;    //!< Eigener Testregler, normale PID-Parameter bleiben erhalten
+    uint32_t wheelMs, rangeMs; //!< Getrennte Zeitstempel fuer Rad und TOF
+    uint32_t wheelDtMs;       //!< Reales Radintervall, erste Messung = 0
+    float feedbackSpeed;      //!< Gedaempfte Rueckmeldung [mm/s]
     float driveSpeed;       //!< Geschaetzte Fahrgeschwindigkeit [mm/s]
     float driveRequest;     //!< Sollneigung aus Geschwindigkeitsfehler [rad]
     float pendingLeft;      //!< Travel since last left command [microsteps]
     float pendingRight;     //!< Travel since last right command [microsteps]
+    bool drivePositionFault; //!< Keine frische Radposition im Abstandsregler
     bool followingObject;    //!< Objekt im gueltigen Messbereich bis 120 mm
     float distSetpoint;		//!< Target distance [mm]
 	float tarVelo;          //!< Clamped target velocity [mm/s] (PID_dist out)
@@ -259,15 +293,26 @@ struct Balancer {
 
     float learnSpeedLimit;  //!< Geschwindigkeit der aktuellen Lernrampe [mm/s]
     float driveBias;        //!< Langsamer Abgleich Neigung zu Radbewegung [rad]
+    float tiltSpeed;        //!< Anteil aus Kippbewegung an der Geschwindigkeit [mm/s]
     float prevDrivePitch;   //!< MPU-Winkel beim letzten frischen TOF-Wert [rad]
     float drivePitch;       //!< Begrenzter Neigungssollwert zum Beschleunigen [rad]
+
+    uint32_t routeLastMs;       //!< Zeitbasis der Routenregelung, getrennt von DispTask
+    bool routeStartError;       //!< Aufrichten / MPU pruefen
+    bool routeDisplayDirty;     //!< Auswahl oder Routenschritt hat sich geaendert
+    uint32_t routeRemaining;   //!< Betrag der Restdrehung in Mikroschritten
+    uint8_t routeBarWidth;      //!< Zuletzt gezeichnete Breite in Pixeln
+    int16_t routeOriginL, routeOriginR;
+    float routeRestL, routeRestR;  //!< Bruchteile bei kleinen Drehvorgaben
 
 	/* ---------- Methods ---------- */
 	void (*init) (Balancer_t *b);			//!< Reset state + load defaults
 	void (*checkPitch) (Balancer_t *b);		//!< Inner balance loop task
+    void (*dispRoute)(Balancer_t *b); //!< TFT nur in der 490-ms-DispTask
+    void (*followRoute)(Balancer_t *b, uint32_t now); //!< Auswahl und Routenbetrieb
     void (*updatePitch) (Balancer_t *b);	//!< Inner balance loop task
     void (*followPitch) (Balancer_t *b);	//!< Open-loop pitch to motor position
-    void (*updateDist) (Balancer_t *b);		//!< Outer distance loop task
+    void (*updateDist) (Balancer_t *b, uint32_t now);		//!< Outer distance loop task
     void (*updateDisplay)(Balancer_t *b);	//!< Refresh TFT data area
     void (*Scope) (Balancer_t *b);			//!< Display 2 Channel Scope
     void (*paramEdit) (Balancer_t *b);		//!< Use rotary encoder
@@ -283,6 +328,7 @@ struct Balancer {
 extern const Balancer_t bala;
 void BalancerConfigurePitch(Balancer_t *b);
 void BalancerReturnToMenu(Balancer_t *b);
+bool BalancerCheckDriveSigns(const Balancer_t *b, TaskModus mode);
 
 
 /**
