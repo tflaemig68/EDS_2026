@@ -35,10 +35,24 @@
  ******************************************************************************
  */
 
-#define SW_Version "Bala-V3.14"
+#define SW_Version "Bala-V3.23"
 
-// V3.14: Gemeinsame Radgeometrie fuer Regler und Diagnoseexport.
-#define WHEEL_CIRC_MM   375.0f                                  //!< wheel circumference [mm]
+// V3.17: Balancer 2026 Rev. 1.1, X nach vorn. Hebelarme ab Radachse,
+// Y ab Boden. Achshoehe 55 mm und Raddurchmesser laut Tabelle 110 mm.
+// MPU laut Masslinie 65 mm, die 80-mm-Masslinie gehoert zum Schwerpunkt.
+#define WHEEL_DIAMETER_MM 110.0f
+#define WHEEL_RADIUS_MM   (0.5f * WHEEL_DIAMETER_MM)
+#define WHEEL_CIRC_MM     (3.141592654f * WHEEL_DIAMETER_MM)
+#define MPU_X_MM          0.0f
+#define MPU_ARM_MM        65.0f
+#define MPU_Y_MM          (WHEEL_RADIUS_MM + MPU_ARM_MM)
+#define TOF_X_MM          80.0f
+// Rev. 1.1: TOF 60 mm ueber der Achse, aufrecht 115 mm ueber Boden.
+#define TOF_ARM_MM        60.0f
+#define TOF_Y_MM          (WHEEL_RADIUS_MM + TOF_ARM_MM)
+#define TOF_MOUNT_DEG     (-19.0f)
+#define CENTER_ABOVE_AXLE_MM 80.0f
+#define VEHICLE_MASS_G    1489.0f
 #define STEPS_PER_REV   3200.0f                                 //!< 200 full steps x 16 microsteps
 #define STEP_MM         (WHEEL_CIRC_MM / STEPS_PER_REV)
 #define TOF_DISPLAY_MAX_MM 999U
@@ -126,6 +140,8 @@ typedef enum
 } TaskModus;
 
 // Gemeinsame Grenzen fuer Startfreigabe und Sollprofil des Lernlaufs [mm].
+// V3.19: Gemeinsame Rohwertgrenze fuer Startvorschau und Fahrbetrieb.
+#define FOLLOW_MAX_MM 120U
 enum { LEARN_MID_MM = 90, LEARN_SPAN_MM = 25,
        LEARN_NEAR_MM = LEARN_MID_MM - LEARN_SPAN_MM,
        LEARN_FAR_MM = LEARN_MID_MM + LEARN_SPAN_MM };
@@ -200,7 +216,10 @@ typedef struct {
     uint8_t commands;
     bool valid;
 } WheelDiag_t;
-#define DIAG_PITCH_RAD 0.00872664626f  // 0.5 Grad
+// V3.22: Auch nach der Identifikation bleibt der Modellweg abgekoppelt.
+#define LEARN_FEED 0.0f
+#define LEARN_SPEED_MM_S 10.0f
+#define DIAG_PITCH_RAD 0.00610865238f  // 0.35 Grad
 
 /**
  * @brief   Central aggregate object of the balancer features.
@@ -293,6 +312,9 @@ struct Balancer {
 
     float learnSpeedLimit;  //!< Geschwindigkeit der aktuellen Lernrampe [mm/s]
     float driveBias;        //!< Langsamer Abgleich Neigung zu Radbewegung [rad]
+    uint8_t learnCatchTicks; // V3.23: begrenzter P-Anteil beim ersten Abfangen
+    float pitchBalanceZero; // V3.22: RAM-Trimmwinkel [rad], nur M_LearnDistCtrl
+    float axleSpeed, centerSpeed; // V3.21: getrennte Schaetzwerte [mm/s]
     float tiltSpeed;        //!< Anteil aus Kippbewegung an der Geschwindigkeit [mm/s]
     float prevDrivePitch;   //!< MPU-Winkel beim letzten frischen TOF-Wert [rad]
     float drivePitch;       //!< Begrenzter Neigungssollwert zum Beschleunigen [rad]
@@ -328,6 +350,7 @@ struct Balancer {
 extern const Balancer_t bala;
 void BalancerConfigurePitch(Balancer_t *b);
 void BalancerReturnToMenu(Balancer_t *b);
+void LearnVelocityRequest(Balancer_t *b);
 bool BalancerCheckDriveSigns(const Balancer_t *b, TaskModus mode);
 
 

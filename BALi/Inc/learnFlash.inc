@@ -3,9 +3,9 @@
  * letzten Wort macht nur den angefangenen Datensatz ungueltig. */
 extern uint32_t __learn_start[] __attribute__((weak));
 extern uint32_t __learn_end[] __attribute__((weak));
-enum { RECORD_WORDS = 8, RECORD_ID = 0x4C440001 }; // Formatversion 1
+enum { RECORD_WORDS = 8, RECORD_ID = 0x4C440001, PITCH_ID = 0x4C440002 }; // Formatversion 1
 _Static_assert(sizeof(LearnParams) == 6 * sizeof(uint32_t), "Update flash format");
-static volatile uint32_t *learnSlot;
+
 
 static uint32_t LearnCRC(const uint32_t *words)
 {
@@ -25,7 +25,8 @@ static void LearnLoad(Balancer_t *b)
     if ((uintptr_t)__learn_start != 0x08060000u ||
         (uintptr_t)__learn_end != 0x08080000u) return;
 
-    learnSlot = __learn_start;
+    // V3.21: KP-Datensaetze unangetastet lassen, nur DistCtrl laden.
+    bool gotDistance = false;
     for (unsigned offset = 128u * 1024 / 4; offset; )
     {
         offset -= RECORD_WORDS;
@@ -38,60 +39,12 @@ static void LearnLoad(Balancer_t *b)
             if (words[i] != UINT32_MAX) blank = false;
         }
         if (blank) continue;
-        if (learnSlot == __learn_start) learnSlot = slot + RECORD_WORDS;
-        if (words[7] != RECORD_ID || words[6] != LearnCRC(words)) continue;
+        if (words[6] != LearnCRC(words)) continue;
+        if (gotDistance || words[7] != RECORD_ID) continue;
         LearnParams saved;
         memcpy(&saved, words, sizeof saved);
         if (!LearnValid(&saved)) continue;
         LearnApply(b, &saved);
-        break;
+        gotDistance = true;
     }
 }
-
-// V3.8: Schreibpfad fuer die Dauer der Diagnose nicht mitbauen.
-#if 0
-static bool LearnSave(const LearnParams *p)
-{
-    if (!learnSlot || (uintptr_t)learnSlot >= (uintptr_t)__learn_end ||
-        !LearnValid(p) || (FLASH->SR & FLASH_SR_BSY)) return false;
-    volatile uint32_t *slot = learnSlot;
-    for (unsigned i = 0; i < RECORD_WORDS; ++i)
-        if (slot[i] != UINT32_MAX) return false;
-
-    uint32_t words[RECORD_WORDS];
-    memcpy(words, p, sizeof *p);
-    words[6] = LearnCRC(words);
-    words[7] = RECORD_ID; // Erst nach geprueften Daten und CRC freigeben.
-    if (FLASH->CR & FLASH_CR_LOCK)
-    {
-        FLASH->KEYR = 0x45670123u;
-        FLASH->KEYR = 0xcdef89abu;
-        if (FLASH->CR & FLASH_CR_LOCK) return false;
-    }
-    learnSlot += RECORD_WORDS;
-    const uint32_t errors = FLASH_SR_SOP | FLASH_SR_WRPERR | FLASH_SR_PGAERR |
-                            FLASH_SR_PGPERR | FLASH_SR_PGSERR | FLASH_SR_RDERR;
-    // Der Startscan kann leere Worte im Flash-Datencache hinterlassen.
-    uint32_t acr = FLASH->ACR;
-    FLASH->ACR = acr & ~FLASH_ACR_DCEN;
-    FLASH->ACR |= FLASH_ACR_DCRST;
-    FLASH->ACR &= ~FLASH_ACR_DCRST;
-    FLASH->SR = errors | FLASH_SR_EOP;
-    FLASH->CR = FLASH_CR_PSIZE_1 | FLASH_CR_PG;
-    bool ok = true;
-    for (unsigned i = 0; i < RECORD_WORDS; ++i)
-    {
-        slot[i] = words[i];
-        __DSB();
-        while (FLASH->SR & FLASH_SR_BSY) { }
-        if ((FLASH->SR & errors) || slot[i] != words[i])
-        {
-            ok = false;
-            break;
-        }
-    }
-    FLASH->CR = FLASH_CR_LOCK;
-    FLASH->ACR = acr;
-    return ok;
-}
-#endif

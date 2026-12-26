@@ -73,6 +73,8 @@ static Balancer_t  BALA;    //!< Central Balancer aggregate
 #define i2cAddr_motR  0x60	//!< Right AMIS stepper I2C address
 /** @} */
 
+static volatile uint32_t measurementMs;
+
 #define StepPaCount   5
 // Reihenfolge: iRun, iHold (auch nach Wiedereinschalten), vMin, vMax, Beschleunigung
 static const uint8_t StepPaValue[StepPaCount] = {15, 7, 2, 5, 4};
@@ -176,6 +178,8 @@ static int CheckAndInitI2cSlaves(uint8_t *DevMask,
                 if (result < 0) break;
                 if (result == 0)
                 {
+                    // V3.20: Erst nach mpuInit die gemeinsame ms-Uhr verbinden.
+                    pMPU1->clockMs = &measurementMs;
                     *DevMask |= DevMPU1;
                     tftPrint("MPU6050 OK", 0, 65, 0);
                 }
@@ -297,9 +301,73 @@ static TaskModus SelectMode(uint8_t devices)
 
 static Scope_t tofScope;
 static bool measurementReady;
-static volatile uint32_t measurementMs;
+
+// V3.20: Nur bei stillstehenden Motoren kalibrieren. Der Mittelwert einer
+// ruhigen Drehrate darf bereits vor der Kalibrierung groesser als 3 Grad/s
+// sein. Streuung und Winkeldrift verhindern das Einlernen einer Drehung.
+typedef struct {
+    uint32_t begin, last;
+    unsigned count;
+    float angle, rate, angleM2, rateM2, firstHalf, sigma;
+} GyroWindow;
+static GyroWindow gyroWindow;
+
+static bool CalibrateGyro(MPU6050_t *imu, float angle, uint32_t now)
+{
+    GyroWindow *w = &gyroWindow;
+    float rate = imu->gyro[2];
+    // V3.23: Handlage im Lernmodus auf den montierten Rahmen beziehen.
+    // Rohe Einzelproben duerfen rauschen. Das Mittel bleibt auf +/-5 Grad begrenzt.
+    bool manual = BALA.TaskMode == M_LearnDistCtrl;
+    float origin = manual ? imu->pitchZero * 57.29578f : 0;
+    if (w->count && now - w->last > 60u) *w = (GyroWindow){0};
+    if (!isfinite(rate) || fabsf(rate) > 12 || !isfinite(angle) ||
+        fabsf(angle - origin) > (manual ? 7.0f : 5.0f) || imu->accel_raw[0] >= 0)
+    {
+        *w = (GyroWindow){0};
+        return false;
+    }
+    if (!w->count) w->begin = now;
+    w->last = now;
+    // Welford: zwei Varianzen ohne weiteren Probenpuffer.
+    float da = angle - w->angle, dg = rate - w->rate;
+    ++w->count;
+    w->angle += da / w->count;
+    w->rate += dg / w->count;
+    w->angleM2 += da * (angle - w->angle);
+    w->rateM2 += dg * (rate - w->rate);
+    uint32_t age = now - w->begin;
+    if (age < 500u) w->firstHalf = w->angle;
+    if (age < 1000u) return false;
+    w->sigma = sqrtf(fmaxf(0, w->rateM2 / w->count));
+    bool valid = w->count >= 100 && fabsf(w->angle - origin) <= (manual ? 5.0f : 3.0f) &&
+                 fabsf(w->rate) <= 8 && w->sigma <= 1.6f &&
+                 w->angleM2 <= 0.60f * 0.60f * w->count &&
+                 fabsf(w->firstHalf - w->angle) <= 0.25f;
+    if (!valid) { *w = (GyroWindow){0}; return false; }
+    imu->gyroOffset = w->rate;
+    imu->gyroCalibrated = 1;
+    // Bisherigen Integrationsfehler verwerfen, Montageoffset beibehalten.
+    imu->pitch = w->angle * (float)_deg2rad - imu->pitchZero;
+    return true;
+}
+
 #include "learnDistCtrl.inc"
-static uint32_t lastMpuMs;
+static uint32_t lastMpuMs, calibrationScreenMs;
+
+// V3.20: Auch ein bewegtes Fahrzeug muss seine Werte anzeigen koennen.
+// Beim Eintritt maximal ein Ruhefenster fuer den Abgleich reservieren.
+// Bei fehlendem Abgleich periodisch einen neuen Versuch zulassen.
+static bool ReserveCalibrationWindow(void)
+{
+    if (!(BALA.devMask & DevMPU1) || MPU1.gyroCalibrated) return false;
+    if (measurementMs - calibrationScreenMs >= 6000u)
+    {
+        calibrationScreenMs = measurementMs;
+        gyroWindow = (GyroWindow){0};
+    }
+    return measurementMs - calibrationScreenMs < 1200u;
+}
 #define MPU_VALUES_PERIOD_MS 2U
 
 /* Keep I2C in the main loop, including between slow TFT writes. */
@@ -310,7 +378,6 @@ static void SampleMpuValues(Balancer_t *b)
     uint32_t now = measurementMs;
     uint32_t elapsed = now - lastMpuMs;
     if (elapsed < MPU_VALUES_PERIOD_MS) return;
-    b->pIMU->timebase = elapsed * 0.001f;
     if (mpuGetPitch(b->pIMU) == I2C_OK) lastMpuMs = now;
 }
 
@@ -426,13 +493,13 @@ static void UpdateMeasurements(Balancer_t *b)
         if (hasMpu)
         {
             BalancerConfigurePitch(b);
+            gyroWindow = (GyroWindow){0};
             /* Seed the low-pass filter from the first complete frame,
              * not zeros or the last orientation before menu entry. */
             b->pIMU->pitch = 0.0f;
             float filter = b->pIMU->swLowPassFilt;
             b->pIMU->swLowPassFilt = 1.0f;
             lastMpuMs = measurementMs;
-            if (!graph) b->pIMU->timebase = MPU_VALUES_PERIOD_MS * 0.001f;
             int result = mpuGetPitch(b->pIMU);
             b->pIMU->swLowPassFilt = filter;
             if (result != I2C_OK) return;
@@ -447,11 +514,21 @@ static void UpdateMeasurements(Balancer_t *b)
         }
         systickSetTicktime(&b->DistCtrlTaskTick, 0);
         systickSetTicktime(&b->DispTaskTick, 0);
+        calibrationScreenMs = measurementMs;
         measurementReady = true;
     }
     else if (graph && hasMpu)
     {
         mpuGetPitch(b->pIMU);
+    }
+    // Bei schneller Menueauswahl den Abgleich auch in den beiden
+    // motorlosen Ansichten ermoeglichen. Nie waehrend eines Fahrbetriebs.
+    if (hasMpu && !b->pIMU->gyroCalibrated && b->pIMU->sampleValid &&
+        gyroWindow.last != b->pIMU->sampleMs)
+    {
+        MPU6050_t *imu = b->pIMU;
+        CalibrateGyro(imu, atan2f(imu->accel_raw[1], -(float)imu->accel_raw[0])
+                      * 57.29578f, imu->sampleMs);
     }
     if (!(b->devMask & DevTOF1) || !isSystickExpired(b->DistCtrlTaskTick)) return;
     systickSetTicktime(&b->DistCtrlTaskTick, (tof->Ranging_Profile_time)+15);		// Reserve von 20 ms zzgl. der angegebenen Messdauer
@@ -638,13 +715,25 @@ int main(void)
                         break;
                     }
 
+                    // V3.20: Kalibrierung im Menue, keine Motorbefehle.
+                    // Die Tasten bleiben bedienbar, lange TFT-Pausen
+                    // verwerfen das angefangene Fenster.
+                    if ((BALA.devMask & DevMPU1) && !MPU1.gyroCalibrated)
+                    {
+                        if (!menuVisible) BalancerConfigurePitch(&BALA);
+                        if (mpuGetPitch(&MPU1) == I2C_OK)
+                            CalibrateGyro(&MPU1, atan2f(MPU1.accel_raw[1],
+                                          -(float)MPU1.accel_raw[0]) * 57.29578f, MPU1.sampleMs);
+                    }
+                    bool openingMenu = !menuVisible;
                     BALA.TaskMode = SelectMode(BALA.devMask);
+                    if (openingMenu) calibrationScreenMs = measurementMs;
                     if (BALA.TaskMode == M_CheckI2cSlaves)
                     {
                         //systickSetTicktime(&BALA.StepTaskTick, StepTaskTickS[M_CheckI2cSlaves]);
                         break;
                     }
-                    // Lernen erst nach separater Startbestaetigung, ohne Parametereditor.
+                    // V3.18: Vorpruefung und Abstandsvorschau vor automatischer Freigabe.
                     if (BALA.TaskMode == M_LearnDistCtrl)
                     {
                         LearnPrepare(&BALA);
@@ -776,7 +865,7 @@ int main(void)
             // Der I2C-Scan nutzt denselben TaskMode und zeigt eigene Meldungen.
             if (menuVisible)
             {
-                bala.updateDisplay(&BALA);
+                if (!ReserveCalibrationWindow()) bala.updateDisplay(&BALA);
             }
             else if (BALA.TaskMode == M_FollowRoute)
             {
@@ -784,8 +873,9 @@ int main(void)
             }
             else if (BALA.TaskMode == M_DispMpuData && measurementReady)
             {
-                // UpdateMeasurements setzt den Timer beim ersten Messwert auf 0.
-                // Danach alle 490 ms zeichnen, MPU zwischen den Zeilen abtasten.
+                // Bei noch fehlendem Menueabgleich ein ungestoertes Fenster
+                // zulassen. Danach auch bei Bewegung den Messwert anzeigen.
+                if (ReserveCalibrationWindow()) continue;
                 bala.updateDisplay(&BALA);
                 SampleMpuValues(&BALA);
                 bala.DispAlphaNumMPU(&BALA, SampleMpuValues);

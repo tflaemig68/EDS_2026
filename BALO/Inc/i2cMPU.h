@@ -130,6 +130,11 @@ typedef struct MPU6050 {
     int16_t gyro_raw[3];
     int16_t temp_raw;
     float timebase;
+    // V3.20: Optionale 1-ms-Zeitbasis je Sensor. gyro[] bleibt unkorrigiert.
+    const volatile uint32_t *clockMs;
+    uint32_t sampleMs, sampleDtMs;
+    float gyroOffset;             // Nullpunkt um die Pitchachse [Grad/s]
+    uint8_t sampleValid, gyroCalibrated;
     float temperature;
     float gyro[3];
     float accel[3];

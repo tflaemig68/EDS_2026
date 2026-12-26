@@ -76,6 +76,11 @@ int8_t mpuInit(MPU6050_t* sensor, I2C_TypeDef* i2cBus, uint8_t i2cAddr, MPUfscal
 
 	sensor->i2c = i2cBus;
 
+    sensor->clockMs = 0;
+    sensor->sampleValid = sensor->gyroCalibrated = 0;
+    sensor->sampleMs = sensor->sampleDtMs = 0;
+    sensor->gyroOffset = 0.0f;
+
 	// default Orientation
 	sensor->RPY[0] = 1;
 	sensor->RPY[1] = 2;
@@ -395,7 +400,10 @@ int16_t mpuGetPitch(MPU6050_t* sensor)
 	I2C_RETURN_CODE_t i2c_return;
 	int16_t *XYZ;
 	float *XYZFiltert;
-	uint8_t readBuffer[14];
+    // Zeitstempel beim Start der Abfrage. Fehlversuche verschieben
+    // den Bezugspunkt nicht. Differenz funktioniert beim SysTick-Ueberlauf.
+    uint32_t now = sensor->clockMs ? *sensor->clockMs : 0;
+    uint8_t readBuffer[14];
 	if (sensor->accel_range != (uint8_t) MPU_DISABLE )
 	{
 		i2c_return = i2cBurstRegRead(sensor->i2c, sensor->i2c_address, MPU6050_AccXYZ, readBuffer, 14);
@@ -404,9 +412,16 @@ int16_t mpuGetPitch(MPU6050_t* sensor)
 		sensor->accel_raw[1] = (readBuffer[2]<<8) + readBuffer[3];
 		sensor->accel_raw[2] = (readBuffer[4]<<8) + readBuffer[5];
 
-		XYZ = sensor->accel_raw;
+        if (sensor->clockMs)
+        {
+            sensor->sampleDtMs = sensor->sampleValid ? now - sensor->sampleMs : 0;
+            sensor->sampleMs = now;
+            sensor->timebase = sensor->sampleDtMs * 0.001f;
+        }
+        XYZ = sensor->accel_raw;
 		XYZFiltert = sensor->accel;
-		filterAccData(XYZ, XYZFiltert, sensor->swLowPassFilt, sensor->accel_range_factor);
+		filterAccData(XYZ, XYZFiltert, sensor->clockMs && (!sensor->sampleValid || sensor->sampleDtMs > 500u) ?
+                      1.0f : sensor->swLowPassFilt, sensor->accel_range_factor);
 
 		sensor->temp_raw = (int16_t) (readBuffer[6]<<8) + readBuffer[7];
 
@@ -420,7 +435,7 @@ int16_t mpuGetPitch(MPU6050_t* sensor)
 	}
 	else
 	{
-		i2c_return = 1;
+		return 1;
 	}
 	int argYaw;
 	float yawAxis;
@@ -438,12 +453,20 @@ int16_t mpuGetPitch(MPU6050_t* sensor)
 	}
 	sensor->pitchAccel = atan2(longAxis, yawAxis)-sensor->pitchZero;
 
-	float gyroPitch =  _deg2rad * sensor->gyro[sensor->RPY[1]-1];			// rad/s
-	if (sensor->pitch == 0)
-	{
-		sensor->pitch = sensor->pitchAccel;  // first run initialize value;
-	}
-	sensor->pitch = (sensor->pitchFilt * (gyroPitch * sensor->timebase + sensor->pitch)) + ((1- sensor->pitchFilt) * sensor->pitchAccel);
+    // V3.20: Montagewinkel und Gyro-Nullpunkt haben verschiedene Einheiten.
+    // Gyro genau einmal korrigieren. Gewicht bei 7 ms unveraendert,
+    // bei TFT-Pausen mit derselben Zeitkonstante exponentiell absenken.
+    float rate = sensor->gyro[sensor->RPY[1]-1] - sensor->gyroOffset;
+    float weight = fminf(1.0f, fmaxf(0.0f, sensor->pitchFilt));
+    if (sensor->clockMs && sensor->sampleDtMs != 7u)
+        weight = sensor->sampleDtMs ? powf(weight, sensor->sampleDtMs / 7.0f) : 1.0f;
+    if (sensor->clockMs ? !sensor->sampleValid || sensor->sampleDtMs > 500u
+                        : sensor->pitch == 0)
+        sensor->pitch = sensor->pitchAccel;
+    else
+        sensor->pitch = weight * (sensor->pitch + rate * (float)_deg2rad * sensor->timebase)
+                      + (1.0f - weight) * sensor->pitchAccel;
+    sensor->sampleValid = 1;
 
 	return i2c_return;
 
