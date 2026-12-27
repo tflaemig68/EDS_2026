@@ -77,7 +77,10 @@ static volatile uint32_t measurementMs;
 
 #define StepPaCount   5
 // Reihenfolge: iRun, iHold (auch nach Wiedereinschalten), vMin, vMax, Beschleunigung
-static const uint8_t StepPaValue[StepPaCount] = {15, 7, 2, 5, 4};
+// V3.25: Vmin-Index fuer TMC222 und AMIS30624 von 2 auf 1 senken,
+// damit die Motoren bei kurzen Stellwegen langsamer anlaufen.
+// Vmax-Index 5 und Beschleunigungsindex 4 bleiben unveraendert.
+static const uint8_t StepPaValue[StepPaCount] = {15, 7, 1, 5, 4};
 static const uint8_t stepMode   = 3;	//!< 1/16 microstepping
 static const bool    stepRotDir = true;	//!< right motor: forward (left motor uses !stepRotDir)
 static I2C_TypeDef *FindDeviceBus(uint8_t address)
@@ -199,14 +202,17 @@ static const struct {
     TaskModus mode;
     char *label;
     uint8_t required;
+    bool driveTrial;
 } modes[] = {
-    { M_DispTofData,     "TOF-MPU-Grafik",    DevTOF1 },
-    { M_DispMpuData,     "TOF-MPU-Werte",     DevMPU1 | DevTOF1 },
+	{ M_DispMpuData,     "TOF-MPU-Werte",     DevMPU1 | DevTOF1 },
+	{ M_DispTofData,     "TOF-MPU-Grafik",    DevTOF1 },
     { M_StepFollowPitch, "M_StepFollowPitch", BALANCE_DEVICES },
     { M_Bala,            "M_Bala",            BALANCE_DEVICES },
     { M_FollowRoute,     "M_followRoute",     BALANCE_DEVICES },
     { M_DistCtrl,        "M_DistCtrl",        BALANCE_DEVICES | DevTOF1 },
-    { M_LearnDistCtrl,   "M_LearnDistCtrl",   BALANCE_DEVICES | DevTOF1 }
+    // V3.43: Gleicher PD-Editor, nur der zweite Eintrag erlaubt ein Fahrprofil.
+    { M_LearnDistCtrl, "Learn Stand 10s", BALANCE_DEVICES | DevTOF1, false },
+    { M_LearnDistCtrl, "Learn Fahrt +/-5", BALANCE_DEVICES | DevTOF1, true }
 };
 
 #define MODE_COUNT (sizeof modes / sizeof modes[0])
@@ -223,10 +229,10 @@ static bool ModeAvailable(TaskModus mode, uint8_t devices)
 }
 
 // SmallFont: 8 x 12 Pixel. Kopf- und Fusszeile gehoeren updateDisplay().
-// Sieben Zeilen plus Bedienhinweis zwischen den beiden Statuszeilen.
+// V3.37: Acht Zeilen passen zwischen die Statuszeilen, dann ohne Hinweis.
 enum { MENU_FIRST_Y = 13, MENU_ROW_HEIGHT = 12,
        MENU_HINT_Y = DISPLAY_FOOTER_Y - 13 };
-_Static_assert(MENU_FIRST_Y + MODE_COUNT * MENU_ROW_HEIGHT <= MENU_HINT_Y,
+_Static_assert(MENU_FIRST_Y + MODE_COUNT * MENU_ROW_HEIGHT <= DISPLAY_FOOTER_Y,
                "Menu entries overlap the status area");
 static bool menuVisible;
 
@@ -256,7 +262,7 @@ static TaskModus SelectMode(uint8_t devices)
         {
             tftPrint("Kein Sensor bereit", 0, MENU_FIRST_Y, 0);
         }
-        else
+        else if (MENU_FIRST_Y+count*MENU_ROW_HEIGHT<=MENU_HINT_Y)
         {
             tftPrint(count > 1 ? "Drehen + Druecken" : "Druecken: Start",
                      0, MENU_HINT_Y, 0);
@@ -284,6 +290,7 @@ static TaskModus SelectMode(uint8_t devices)
     setRotaryPosition(0);
     tftSetColor(tft_GREEN, tft_BLACK);
     TaskModus mode = modes[available[selected]].mode;
+    BALA.learnDrive=modes[available[selected]].driveTrial;
     if (mode == M_FollowRoute) return mode; // Bildschirmaufbau in BalancerDispRoute
     if (mode == M_DispMpuData)
     {
@@ -646,7 +653,7 @@ int main(void)
                 LearnExport(&BALA);
             else if (BALA.TaskMode != M_CheckI2cSlaves)
             {
-                if (BALA.TaskMode == M_LearnDistCtrl)
+                if (BALA.TaskMode == M_LearnDistCtrl && !BALA.learnEditing)
                     LearnFinish(&BALA, "Abbruch B1");
                 else
                     BalancerReturnToMenu(&BALA);
@@ -736,7 +743,9 @@ int main(void)
                     // V3.18: Vorpruefung und Abstandsvorschau vor automatischer Freigabe.
                     if (BALA.TaskMode == M_LearnDistCtrl)
                     {
-                        LearnPrepare(&BALA);
+                        // V3.40: Auswahl vor der Zeitmessung, B1 verwirft
+                        // den Entwurf ohne einen leeren Versuch zu exportieren.
+                        BalancerBeginLearnEdit(&BALA);
                         break;
                     }
                     if (BALA.TaskMode == M_FollowRoute)
@@ -830,6 +839,16 @@ int main(void)
                     break;
                 }
                 case M_LearnDistCtrl:
+                    if (BALA.learnEditing)
+                    {
+                        bala.paramEdit(&BALA);
+                        if (!BALA.learnEditing)
+                        {
+                            tftFillScreen(tft_BLACK);
+                            LearnPrepare(&BALA);
+                        }
+                        break;
+                    }
                     LearnTick(&BALA);
                     break;
                 case M_DistCtrl:

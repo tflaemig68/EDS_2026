@@ -5,9 +5,271 @@
 3. Das Fahrzeug sichern, ein festes Ziel ausrichten und M_LearnDistCtrl starten. Während der Fahrt bricht B1 die Messung ab. Das Fahrzeug sendet auch bei Abbruch die bis dahin erfassten Werte.
 4. Nach dem Motorstopp die Übertragung abwarten. Die Meldung im PC-Fenster bestätigt das Speichern. Mit **Strg+V** die Kurzdiagnose in den Chat einfügen. Für die komplette Zeitreihe zusätzlich die CSV-Datei anhängen.
 5. Bei einer Unterbrechung von zehn Sekunden zeigt das Skript den letzten Abschnitt und die empfangene Zeilenzahl an. Das Fenster offen lassen und am Ergebnisbildschirm **B1** drücken. Der neue Empfang ersetzt den unvollständigen Block. Mit Strg+C lässt sich das Warten beenden.
-6. Nach erfolgreichem Speichern das Skript für eine weitere Kopie neu starten und am Ergebnisbildschirm **B1** drücken. Der Drehknopf führt zurück ins Menü.
+6. Die CMD wartet nach dem Speichern auf die nächste Messung. **B1** am Ergebnisbildschirm sendet die letzte Messung erneut. Der Drehknopf führt zurück ins Menü. **Q** im Konsolenfenster beendet die Aufzeichnung.
 
 Die Daten liegen unter `BALi\Messdaten\LearnDist_Datum_Uhrzeit_Millisekunden`. Die TXT-Datei enthält Diagnose und Parametersätze, die CSV-Datei enthält die Zeitreihe mit Semikolon und Dezimalkomma. Die Versuchsnummer verbindet beide Dateien. Die automatische Zwischenablage lässt sich mit `-NoClipboard` abschalten.
+
+## V3.43 mit zehn Sekunden Stand oder Fahrt (Protokoll 29)
+
+Im Menue **Learn Stand 10s** als Referenz oder separat **Learn Fahrt +/-5** auswaehlen. Beide verwenden den bisherigen Kp/Kd-Editor mit Startwerten 6000 und 1400. Die Werte bleiben bis zum Reset im RAM. Fahrzeug sichern, ein festes Ziel ca. 95 mm horizontal vor dem TOF ausrichten und die Handpruefung durchlaufen. B1 stoppt weiterhin, im Ergebnisbild wiederholt B1 den Export. Kein automatischer Wechsel vom Stand zur Fahrt.
+
+* Der Test dauert ab Motorfreigabe 10 s, nominal 1430 Messpunkte. Zeitstempel statt Anzahl entscheiden. Die MPU-Vorpruefung und die Motoraufzeichnung teilen einen RAM-Puffer. Bei Abbruch vor Motorfreigabe werden weiterhin MPU- und Startdaten ausgegeben.
+* Nach dem Abfangen (250 ms im Winkelband, maximal 3500 ms) prueft die Firmware alle 49 ms die letzten 1,5 s. Ruhig bedeutet Betrag des Mittelwerts bis 0,25 Grad und Sigma bis 0,20 Grad in beiden Zeitrastern, maximal 0,65 Grad absolut, keine Stellgrenze und maximal 3 mm Achsversatz im Fenster. Die bisherigen Schutzabschaltungen gelten weiter.
+* Nur Fahrt darf zwischen 3 und 4 s bei aktuellem ruhigem Fenster, frischem TOF, Achsweg unter 8 mm und integrierter Sollgeschwindigkeit unter 10 mm/s starten. Andernfalls endet der Versuch ohne Fahrprofil. Das nominale Profil beginnt mit -5 mm/s vom Objekt weg, danach +5 mm/s zurueck. Je Richtung 0,5 s Rampe, 1 s konstant und 0,5 s Bremsen, theoretisch je 7,5 mm. Nachlauf mindestens 2 s. Die Rampenbeschleunigung wird zum PD addiert, der Abstand und die tatsaechliche Geschwindigkeit werden dabei nicht nachgeregelt.
+* Neue CSV-Spalten Profil, Fahrphase, VSoll_mm_s und Ruhig. VSoll ist die Vorsteuerung, VIntegriert die gemeinsame Sollgeschwindigkeit einschliesslich PD. Die Auswertung nennt Weg je Richtung aus Sollprofil, Radzaehlern, kippkorrigierter Achse und TOF (erste minus letzte vier gueltige Werte im Mittel). Zaehler allein belegen keine Bodenbewegung. Die ruhigen Radwege umfassen nur zusammenhaengende Stand- und Nachlaufabschnitte mit gesetztem Ruhig-Flag.
+* Standziel erreicht verlangt einen beendeten Lauf, Balance-Sigma unter 0,5 Grad, weniger als 5 Prozent v-Limit ausserhalb der Fahrphasen, letzte 2 s Sigma unter 0,5 Grad, Trend bis +0,05 Grad/s und ein ruhiges Schlussfenster. Das Standziel bewertet keine Fahrwegguete. Die vier letzten 500-ms-Fenster bestimmen die Steigung. Auch bei Abbruch sind die letzten 2 s, sofern vorhanden, im Einzelbericht enthalten.
+* Parametervergleich.csv trennt Stand5s, Stand10s und Fahrt10s. Spaet und Trend sind Mittelwerte der letzten 2 s vollstaendiger Zehnsekundenversuche. Streuung ist die Stichprobenstandardabweichung der spaeten Sigma-Werte zwischen Wiederholungen. AbbruchProzent zaehlt vorzeitig beendete Motorlaeufe. Die fruehen Kennwerte bleiben bei 500 bis 2000 ms. Bisherige Daten lassen sich mit `.\LearnDist.cmd -Compare` neu gruppieren.
+
+## V3.42 mit erweitertem Kp-Bereich (Protokoll 28)
+
+Kp 4000 bis 22000 in 250er-Schritten, Startwert 10000. Kd bleibt bei 800 bis 1800 in 50er-Schritten, Startwert 1200. Der Editor zeigt die Grenzen aus balancer_t.h an. LearnDist.ps1 akzeptiert ab V3.42 auch vierstellige Kp-Werte.
+
+Der lokale Selbsttest verwendet fuer die Richtungsprobe 0,20 mal a_max/Kp und fuer den Begrenzungstest 1,10 mal a_max/Kp in rad. Diese Winkel werden ausschliesslich simuliert. Der Test prueft die Stellrichtung und die Begrenzungen, keine mechanische Stabilitaet. Bei Kp <= 9810 fehlt im vereinfachten Pendelmodell die positive Rueckstellwirkung. Fahrzeug bei Versuchen gegen Umkippen sichern.
+
+## V3.41 mit Kp und Kd (Protokoll 28)
+
+**Learn Kp / Kd** zeigt beide Werte an. Der gelbe Wert ist aktiv. Kp durch Drehen einstellen (14000 bis 22000 in 250er-Schritten), dann druecken. Kd einstellen (800 bis 1800 in 50er-Schritten). Fahrzeug sichern. Erst der zweite Druck uebernimmt das Paar und startet die Vorpruefung mit anschliessender automatischer Motorfreigabe. B1 verwirft im Editor beide Aenderungen. Nach Reset gelten Kp 15000, Kd 1200 und Alpha 0,70. Die Einstellungen bleiben bis zum Reset im RAM.
+
+Die Kurzdiagnose enthaelt D/P als Quotient der Effektivwerte je 500 ms vor der Stellbegrenzung. Bei P = 0 ist er undefiniert. Relatives Wachstum ist der Quotient der Pitch-Streuungen aus 1500 bis unter 2000 ms und 500 bis unter 1000 ms, zusaetzlich als prozentuale Aenderung. Unter 0,001 Grad Anfangsstreuung oder bei zu kurzer Messung entfaellt der Quotient.
+
+Nach jeder Motorfahrt aktualisiert das Skript Parametervergleich.csv im Ausgabeordner. Die Tabelle erscheint auch auf der Konsole und bei aktivierter Zwischenablage zusammen mit der Kurzdiagnose. Offline neu aufbauen mit `.\LearnDist.cmd -Compare`. Fuer getrennte Versuchsreihen kann -OutputDirectory einen anderen Messordner festlegen. Bei geoeffneter Tabelle in Excel ggf. schliessen und -Compare wiederholen.
+
+* Grundlage sind LearnDist_*_B.csv mit Kp, Kd, Alpha und Ergebnis. Identische Dateien (B1) zaehlen einmal. Vorpruefungen ohne Motorfahrt bleiben ausser Betracht.
+* Gruppierung nach Kp, Kd und Alpha. Laeufe umfasst auch fruehe Abbrueche. Beendet zaehlt vollstaendige Standtests, unabhaengig vom strengeren PC-Ziel. Start ist der mittlere vorzeichenbehaftete Startwinkel aller Laeufe in Grad.
+* Fenster zaehlt Laeufe, die das gemeinsame Intervall 500 bis unter 2000 ms abdecken. Die weiteren Spalten mitteln nur definierte Kennzahlen dieser Laeufe. Ein Strich bedeutet fehlende Daten.
+* Sigma in Grad, Wachstum in Grad/s zwischen erster und dritter Fenstermitte (Abstand 1 s), Faktor wie oben, DP als RMS(D)/RMS(P) ueber das gesamte Vergleichsintervall. Rad ist der mittlere absolute Zaehlerweg je Rad in mm, LimitV der Anteil geschwindigkeitsbegrenzter Takte in Prozent. Anders als der Trend im Einzelbericht verwendet Wachstum immer genau drei Fenster.
+* Fuer die Bewertung auch die Abbruchquote und die einzelnen Startwinkel pruefen. Bei wenigen Wiederholungen oder abweichenden Startbedingungen ist eine Rangfolge nur vorlaeufig.
+
+## V3.40 mit manueller Kp-Wahl (Protokoll 28)
+
+Im Menue **Learn Kp einstellen** waehlen. Vor jedem Standtest bleibt der Antrieb aus. Drehen aendert den Entwurf in 250er-Schritten von 14000 bis 22000. B1 verwirft den Entwurf und kehrt ohne Messung zum Menue zurueck. Ein weiterer Druck auf den Drehknopf bestaetigt Kp und startet die bekannte MPU-Vorpruefung mit anschliessender automatischer Motorfreigabe. Das Fahrzeug vor der Bestaetigung sichern.
+
+Der eigene Learn-Parametersatz startet nach Reset mit Kp 17000, Kd 1536 und Alpha 0,70. Nur Kp ist einstellbar. Der bestaetigte Wert bleibt im RAM bis zum Reset erhalten, getrennt von Bala und DistCtrl. Im laufenden Versuch ist der Editor gesperrt. Am Ergebnisbildschirm sendet B1 erneut, ein Druck auf den Drehknopf fuehrt zurueck zum Menue. Fuer die naechste Messreihe Learn erneut auswaehlen.
+
+Die Kennung B bleibt erhalten. Das aktualisierte LearnDist.ps1 prueft den empfangenen Kp gegen das Einstellraster und gibt ihn in TXT und Fahr-CSV aus. Bei Abbruch vor Motorfreigabe steht Kp im TXT-Kopf.
+
+## V3.39 mit Kp 17000 (Protokoll 28)
+
+**Learn Kp 17000** startet einen Standtest. Die Kennung B bleibt fuer das Empfangsformat erhalten. Der Kopf nennt Version und Verstaerkungen. Neu gespeicherte CSV-Dateien aus Protokoll 28 enthalten Kp, Kd, Alpha und Ergebnis auch fuer die Offline-Auswertung. Alte Dateien bleiben lesbar.
+
+Die TXT-Auswertung zeigt pro vollem 500-ms-Fenster Pitch-Sigma, Effektivwert von P und D vor Begrenzung, Anteil der Takte am Beschleunigungs- und Geschwindigkeitslimit und je Rad die Summe der absoluten bzw. vorzeichenbehafteten Zaehlerdifferenzen. Ein Intervall wird am Ende verbucht. Die Umrechnung gilt fuer 345,575 mm Radumfang und 3200 Schritte. Ein Restfenster unter 500 ms geht nur in die Gesamtauswertung ein.
+
+Aus den vollen Fenstern nach den ersten 500 ms wird die Steigung von Sigma in Grad/s per linearer Regression bestimmt. Die Frequenzschaetzung im Bereich 1 bis unter 5 Hz verwendet 1,5 s mit 0,5 s Versatz. Das erste Fenster enthaelt den Start. Aufloesung etwa 0,67 Hz.
+
+Messziele fuer den etwa 5 s langen Standtest mit 715 Proben sind Balance-Sigma unter 0,5 Grad, weniger als 5 Prozent Limit v in der Balancephase und Trend bis +0,05 Grad/s. Letzteres ist eine Auswertetoleranz. Die Gesamtbewertung beschreibt den Versuch und liefert keinen mathematischen Stabilitaetsnachweis. Der hochfrequente Peak wird getrennt ausgewiesen. Firmware-Abschaltungen bleiben unveraendert. Bei alten CSV-Dateien ohne Ergebnisfeld ist der Abbruchgrund nur aus der TXT ersichtlich.
+
+## V3.38 B mit schnellerem Gyrofilter (Protokoll 28)
+
+Im Menue gibt es nur **Learn B  Gyro**. Der Standtest verwendet Kp 21330 und Kd 1536 aus V3.37 A. Der Tiefpass im D-Zweig hat jetzt Alpha 0,70. Die Geschwindigkeits-, Beschleunigungs- und Weggrenzen bleiben erhalten. Abstandsregelung und Parameteradaption bleiben aus.
+
+Die Datei endet wie bei V3.37 B auf _B. Die TXT nennt die Firmwareversion. Die neue CSV enthaelt neben GyroZ_korr_Grad_s (nach Offsetabzug) auch GyroZ_D_Grad_s (nach Tiefpass), beide im selben 7-ms-Takt. Die Kurzdiagnose enthaelt
+
+- Pitch-Streuung je 500 ms und deren Aenderung vom ersten vollstaendigen Fenster nach 500 ms bis zum letzten. Positive Werte zeigen eine Zunahme.
+- Hann-Spektrum des Pitch ab 500 ms sowie separat ab Balancebeginn. Ab 1,4 s nutzbarer Dauer werden die Spitzen bei 1 bis unter 5 und 5 bis unter 60 Hz geschaetzt. Unter 2 s ist die Frequenzzuordnung besonders unsicher.
+- Bei der dominanten tiefen Pitch-Frequenz den Phasenverzug zwischen Gyro-Eingang und D-Filterausgang sowie zwischen integrierter Sollgeschwindigkeit und Zaehlergeschwindigkeit je Rad. Positive Zeiten bedeuten Nachlauf. Die Geschwindigkeit aus zwei Zaehlerstaenden gilt fuer die Intervallmitte und erfasst keinen Schlupf. Bei zu kleiner Anregung entfaellt die jeweilige Schaetzung.
+
+Eine gespeicherte Standtest-CSV laesst sich mit `.\LearnDist.cmd -InputFile <CSV-Pfad> -NoClipboard` erneut auswerten. Als Referenz dienen die vorhandenen V3.37-A-Messungen.
+
+## V3.37 mit getrennten Standtests A und B (Protokoll 27)
+
+Im Hauptmenue **Learn A  PD alt** oder **Learn B  PD neu** mit dem Drehknopf auswaehlen und druecken. Jeder Start umfasst genau einen Versuch. Es erfolgt kein automatischer Wechsel. Nach der Messung kehrt der Drehknopf zum Menue zurueck. B1 wiederholt am Ergebnisbildschirm die letzte Uebertragung.
+
+| Parameter | A | B |
+| --- | ---: | ---: |
+| Auslegungs-Kreisfrequenz in 1/s | 12 | 10 |
+| Daempfungsgrad | 0,8 | 1,1 |
+| KP in mm/s2/rad | 21330 | 17810 |
+| KD in mm/s/rad | 1536 | 1760 |
+
+A verwendet die PD-Werte von V3.36. Beide Varianten verwenden dieselbe neue Vorlaufbegrenzung und dieselben Schutzgrenzen. Fuer den Vergleich das Fahrzeug sichern und bei gleichem Zielabstand (90 bis 100 mm) mit moeglichst gleicher Anfangsneigung starten. Je drei Versuche abwechselnd A und B sind ein erster Vergleich. Die Start- und Kipppruefung entspricht V3.36.
+
+### Vorlauf und Abfangen
+
+Die Grenze betraegt 16 Mikroschritte je Motor. Die Ueberschreitung des rechnerischen Vorlaufs wird ueber eine Rueckfuehrzeit von 28 ms in eine Geschwindigkeitskorrektur umgerechnet. Die Korrektur bremst nur nach aussen gerichtete Bewegung. Der integrierte Sollwert bleibt innerhalb von 60 mm/s und aendert sich bei 7 ms um maximal 10,5 mm/s (1500 mm/s2). Der an den IC gesendete Positionsbefehl bleibt unabhaengig davon begrenzt. Drei aufeinanderfolgende Vorlaufbegrenzungen derselben Seite beenden den Lauf.
+
+Das Abfangen hat maximal 3500 ms Zeit. Der erste bestaetigte Zeitpunkt nach mindestens 250 ms im Winkelfenster markiert den Beginn der Balancephase. Der Eintrag "Balance ab 0 ms" bedeutet, dass diese Phase nicht erreicht wurde. Die Gesamtlaenge bleibt bei 715 Takten. Ohne vollstaendiges 1,5-s-Prueffenster wird kein regulaeres Ende gemeldet. Die aeusseren Regler bleiben aus.
+
+### Auswertung
+
+Dateinamen enden auf _A oder _B vor der Erweiterung. Das Skript liest auch aeltere Protokolle. Die neuen Spalten ergaenzen die V3.36-Daten.
+
+* Variante und Phase kennzeichnen jede Probe. Die TXT nennt den Pitch-Effektivwert je Phase und die Zahl der Vorlaufeingriffe. Die Frequenzanalyse wird ab 500 ms und separat fuer die Balancephase berechnet, sofern jeweils mindestens zwei Sekunden vorliegen.
+* VorlaufRoh_Schritte ist der ungerundete Vorlauf vor der Korrektur. Vorlauf_Schritte bleibt der gesendete Zielwert minus gelesene Position.
+* KorrekturV_mm_s ist der Eingriff der Vorlaufrueckfuehrung gegenueber der bereits geschwindigkeitsbegrenzten Vorgabe. DeltaV_mm_s ist die gesamte Aenderung der integrierten Geschwindigkeit im Takt.
+* AEff_mm_s2 ist DeltaV_mm_s geteilt durch die Taktzeit, mit Rundung auf Basis der uebertragenen Hundertstel mm/s. Dieser Wert beschreibt die Aenderung des internen Sollwerts. Er ist keine Messung der Fahrzeugbeschleunigung.
+
+## V3.36 mit beschleunigungsbasiertem Standtest (Protokoll 26)
+
+Ziel ist die Messung des inneren Pitch-Regelkreises. Das Fahrzeug kann sich beim Abfangen in beide Richtungen bewegen. Gegen Umkippen sichern, ein festes Ziel ca. 95 mm horizontal vor dem Sensor ausrichten und die Handpruefung wie bisher durchlaufen. B1 beendet den Versuch. Nach Freigabe laufen maximal 715 Takte (ca. 5 Sekunden). Die Meldung "Standtest beendet" bezeichnet das Ende der Aufzeichnung, keine bestaetigte Stabilitaet.
+
+### Regler
+
+* Sollpitch 0 Grad. Automatischer Trim, Richtungsfahrt, Geschwindigkeits-PI und Abstandsregler bleiben aus. Die TOF- und Radpaarmessung dient alle 49 ms zur Ueberwachung. Die Treiberparameter bleiben unveraendert.
+* Startmodell fuer kleine Winkel in rad mit idealer Achsbeschleunigung a und Schwerpunkthoehe h = 80 mm ueber der Achse. Aus h mal Winkelbeschleunigung = g mal Pitch minus a folgen mit Kreisfrequenz 12/s und Daempfungsgrad 0,8 die Startwerte KP = 21330 mm/s2/rad und KD = 1536 mm/s/rad. Das Modell vernachlaessigt u.a. Traegheitsverteilung, Reifenelastizitaet und Verzoegerung des Antriebs. Den D-Anteil liefert die gefilterte Gyro-Z-Rate.
+* Der Regler begrenzt die Sollbeschleunigung auf +/-1500 mm/s2 und integriert sie zur Sollgeschwindigkeit (maximal +/-60 mm/s). Die mittlere Geschwindigkeit des Takts liefert den Wegzuwachs. Der erste Takt rechnet mit 7 ms, danach gilt die gemessene MPU-Zeit. Beide Raeder folgen ab dem Startreset demselben fortlaufenden Sollweg. Alle 7 ms wird abwechselnd ein Rad gelesen und neu gesetzt.
+* Maximal 10 Mikroschritte Vorlauf zum IC-Zaehler. Bei Begrenzung wird die Sollposition nachgefuehrt und eine weiter nach aussen gerichtete Geschwindigkeit geloescht. Drei aufeinanderfolgende Vorlaufbegrenzungen derselben Seite beenden den Lauf. Die Weggrenze betraegt 20 mm. Die Begrenzungen beziehen sich auf das Sollprofil und die IC-Zaehler. Sie garantieren keine entsprechende Bodenbewegung.
+* Nach dem Abfangen (250 ms innerhalb ca. 0,65 Grad, maximal 2,5 s Wartezeit) werden gleitend 1,5 s auf Pendeln und Drift geprueft. Der Test stoppt bei einer Pitch-Streuung ueber 0,65 Grad oder Drift ueber 15 mm/s. Die Sturz-, Takt-, I2C-, TOF- und Resetpruefungen sind aktiv.
+
+### Messdaten
+
+Nach Motorfreigabe entstehen eine TXT und bei vorhandenen Proben eine gemeinsame CSV. Bei fehlender Freigabe bleiben die bisherigen MPU- und Startdiagnosen erhalten. Das neue PowerShell-Programm liest auch die alten Protokolle.
+
+| Spalten | Bedeutung |
+| --- | --- |
+| P_mm_s2, D_mm_s2, ASoll_mm_s2 | P und D einzeln gerundet sowie begrenzte Summe vor Geschwindigkeitsintegration |
+| VIntegriert_mm_s, Sollposition_Schritte | Zustandswerte nach Begrenzung, keine Sensormessungen |
+| Pos_Schritte, Ziel_Schritte, Vorlauf_Schritte | IC-Zaehler vor dem Befehl, neues Ziel, neues Ziel minus Zaehler |
+| RestAlt_Schritte, Rad_dt_ms, VRad_mm_s | Vorheriges Ziel derselben Seite minus Zaehler, Zeit und Geschwindigkeit seit dem letzten Lesen dieser Seite |
+| LimitA, LimitV, LimitPos | Eingriffe in die jeweilige Integration oder Stellgroesse |
+| TOF_mm, VAchse_mm_s, WegAchse_mm | Frische Schraegentfernung, aus Radpaar und Kippkorrektur geschaetzte Achsgeschwindigkeit und Weg |
+
+Die TXT fasst Maxima und Begrenzungen zusammen. Aus den Pitch-Werten ab 500 ms berechnet PowerShell Mittelwert und Standardabweichung. Ab zwei weiteren Sekunden werden die staerksten Pitch-Amplituden in den Baendern 1 bis unter 5 und 5 bis unter 60 Hz mit Hann-Fenster und realen Zeitstempeln geschaetzt. Die Analyse kann mit LearnDist.cmd -InputFile <CSV-Datei> wiederholt werden.
+
+## V3.35 mit kompakter Datenuebertragung (Protokoll 25)
+
+Die Regelung und die Freigabegrenzen entsprechen V3.34. Fuer die neue Firmware das mitgelieferte LearnDist.ps1 verwenden. Es liest auch die bisherigen Formate.
+
+* Nach Motorfreigabe bleiben die Kennwerte der MPU- und Startpruefung in der TXT erhalten. Die zugehoerigen Rohdaten werden nur bei fehlender Motorfreigabe gesendet. TFT-Einzelzeiten und der alte Endpunktvergleich entfallen.
+* Das 7-ms-Nullprotokoll verwendet Phasennummern. Die Fahrdaten enthalten nur das jeweils aktive Rad und die neuen Radpaarmessungen. PowerShell stellt die gewohnten CSV-Spalten wieder her. Der Pitch-PD ist die Summe aus P und D, der Pitch-I-Anteil ist null.
+* Bei einem Abbruch nach Motorfreigabe ohne Fahrproben entstehen die TXT und die vorhandenen Null- und Raddateien. Eine leere Haupt-CSV wird vermieden. Bei Abbruch vor Motorfreigabe bleibt die MPU-Pruefung wie bisher in der Haupt-CSV.
+
+## V3.34 mit Kaskadenregelung und Protokoll 24
+
+Im Lernmodus gibt die Geschwindigkeitsrampe den Sollwert des PI-Reglers vor. Der PI stellt den Sollpitch des inneren PD ein. Beide laufen im 7-ms-Takt. Die direkte Radwegaufschaltung bleibt in allen Phasen bei null. Das Richtungsprofil fordert zum Test je 10,4 mm mit maximal 4 mm/s in beide Richtungen. Die kleine Rueckwaertsprobe und die Freigabe der zweiten Fahrstufe bleiben erhalten.
+
+Die Startwerte sind KP = 0,00025 rad/(mm/s) und KI = 0,0004 rad/mm. Bei einer Saettigung von 0,35 Grad darf das Integral nur noch in Gegenrichtung wirken. Es ist auf 0,20 Grad begrenzt und wird in der Richtungspause und beim Phasenwechsel zum Trimmen geloescht. Die Parameter werden nicht ins Flash geschrieben.
+
+* **TXT** zeigt die Aufrufe von StepperResetPosition je Seite seit Motorfreigabe. Erwartet werden Init 1/1, Lauf 0/0 und I2C-Fehler 0/0. Ein weiterer Aufruf beendet den Versuch. Ein autonomer Reset des IC ohne Softwareaufruf wird damit nicht erkannt.
+* **_Null7ms.csv** zeigt Sollgeschwindigkeit, aktiven Sollpitch, Istposition vor dem Befehl und das neu bestaetigte Ziel. **_Rad14ms.csv** vergleicht je Motor das vorherige Ziel mit dem aktuellen Istwert, einschliesslich 16-Bit-Ueberlauf. Der erste Restwert bleibt leer. Die TXT nennt Effektivwert, Maximum und Haeufigkeit. Eine Restabweichung allein beweist weder einen Reset noch einen Schrittverlust.
+* **_Null.csv** zeigt alle 49 ms VFenster_mm_s und PI_I_Grad. Die Geschwindigkeit stammt aus den Steigungen der letzten 15 Messungen je Rad (nominal 196 ms), mit Kippkorrektur +R mal Winkelaenderung in rad. Der Mittelwert beider Steigungen geht in den naechsten PI-Takt ein. Vor dem ersten vollen Fenster steht hier null.
+* **Nullfenster** nennt Mittelwert, Streuung dreier Abschnittsmittel und Effektivwert der Schwingung innerhalb der Abschnitte im letzten vollstaendigen Prueffenster. Die Freigabegrenze von 0,35 Grad gilt fuer die langsame Streuung und die Abweichung vom Trimmwert. Die Gesamtstreuung darf weder bei 7 noch bei 49 ms mehr als 0,65 Grad betragen.
+* **Fahr-CSV** ergaenzt VFenster_mm_s aus Rampe minus gerundetem Geschwindigkeitsfehler, PI_I_Grad und Sollweg_mm. WegAuf_mm, Auf_L, Auf_R und PitchVor_Grad bleiben null. AVor_mm_s2 bezeichnet die Steigung der Sollrampe. Die Treiberpositionen sind keine unabhaengigen Radsensoren. Den Weg weiterhin mit dem festen TOF-Ziel vergleichen.
+
+## V3.33 mit langsamer Richtungsprüfung und Protokoll 23
+
+Während der Richtungsprüfung bleibt der Sollpitch bei 0° relativ zur Nulllage. Die Balanceregelung bleibt aktiv. Der tatsächliche Pitch kann beim Beschleunigen, Bremsen oder Abfangen abweichen. Das Fahrzeug gegen Umfallen sichern und die Räder frei rollen lassen.
+
+| Phase | Geschwindigkeitsvorgabe | Dauer |
+|---|---|---:|
+| RampePlus, Plus, RueckPlus | 0 → +4 → 0 mm/s | 500 + 2100 + 500 ms |
+| Pause | 0 mm/s | 500 ms |
+| RampeMinus, Minus, RueckMinus | 0 → −4 → 0 mm/s | 500 + 2100 + 500 ms |
+
+Die Beschleunigung beträgt im Betrag 8 mm/s². Der geplante Weg einschließlich der Rampen beträgt 10,4 mm je Richtung. Die Phasennamen bezeichnen jetzt die Geschwindigkeit. Die Wegbilanz umfasst Anfahren, Rollen und Bremsen. Für die Richtungsregression zählen nur die letzten 1800 ms der jeweiligen Konstantfahrt.
+
+Bei geringer Nettobewegung und plausiblen Treiberzählern folgt nach dem Nullabgleich die begrenzte Rückwärtsprobe aus V3.32, jetzt ebenfalls mit 0° Sollpitch, −4 mm/s und 8 mm/s². Einschließlich Bremsen ergeben sich etwa 4 mm Sollweg. Die Bestätigung erfordert weiterhin mindestens 3 mm Rückweg sowohl am Rad als auch am TOF. Die anschließende reguläre Fahrstufe mit −25 mm/s bleibt unverändert.
+
+## V3.32 mit begrenzter Rückwärtsprobe und Protokoll 22
+
+Bei geringer Nettobewegung in den beiden Haltephasen prüft die Firmware zusätzlich, ob die Treiberzähler den zuletzt gesendeten Zielen folgen. Jeder Motor muss mindestens fünf passende Änderungen in jeder Richtung liefern. Fehlende Radantwort, deutliche Gegenbewegung, ungültige Sensordaten und die bisherigen Schutzgrenzen stoppen den Test weiterhin. Die Zähler allein belegen keine Bewegung gegenüber dem Boden.
+
+Bei plausiblen Zählerwerten und schwachem Wegsignal läuft der Nullabgleich weiter. Nach erfolgreicher Kontrolle ersetzt eine Rückwärtsprobe mit −8 mm/s die erste Fahrt mit −25 mm/s. Die Probe nutzt die normale Geschwindigkeitsrampe mit 40 mm/s² ohne festen Testwinkel. Die Balance bleibt aktiv. Der geplante Weg einschließlich Bremsen beträgt rund 8 mm. Bei klar bestätigter Richtung im ersten Test bleibt das Profil mit zweimal −25 mm/s erhalten.
+
+Für die begrenzte Probe vergleicht die Firmware die mittleren Positionen vor dem Anfahren und nach dem Bremsen. Beide Fenster benötigen mindestens drei gültige TOF-Proben. Bei gleicher Zeitbasis müssen Radachse und TOF jeweils mindestens 3 mm Rückweg zeigen und dürfen höchstens 5 mm voneinander abweichen. Erst dann beginnt die zweite Fahrt mit −25 mm/s. Bei fehlender Bestätigung endet die Messung mit den bereits erfassten Daten. Die automatische Aufzeichnung am PC wartet anschließend auf den nächsten Versuch.
+
+Im Bericht beschreibt „Richtung Regression“ nur die erste Prüfung. „Kurztest nach Bremsen“ nennt die beiden gemessenen Wege in Millimetern. Negative Werte bedeuten Bewegung vom festen Ziel weg. Für den nächsten Versuch das Fahrzeug gegen Umfallen sichern, die Räder frei lassen und Platz für die Rückwärtsbewegung vorsehen. B1 beendet den Versuch.
+
+## V3.31 mit Geschwindigkeitsvorsteuerung und Protokoll 21
+
+Das Fahrzeug fährt bereits während der Richtungsprüfung zuerst auf das Ziel zu und dann zurück. Das Fahrzeug gegen Umfallen sichern, die Räder frei rollen lassen und ein festes Ziel verwenden. B1 bricht die Messung ab.
+
+Die Pitch-Rampen von 1°/s bleiben ohne Vorsteuerung. Beim Halten von +0,8° steigt die Vorgabe in 200 ms auf +8 mm/s, bleibt 1100 ms konstant und sinkt in 200 ms auf null. Bei −0,8° gilt das gleiche Profil mit −8 mm/s. Die Beschleunigung beträgt im Betrag 40 mm/s². Der Sollweg je vollständiger Haltephase beträgt damit ±10,4 mm. Die 20-mm-Grenze des Nullabgleichs und die Freigabekriterien bleiben erhalten.
+
+Die Richtungsprüfung bewertet jetzt die gemeinsame Wirkung von Vorsteuerung und Pitchregler. Die TXT-Datei und die Zwischenablage enthalten je Haltephase zwei Auswertungen.
+
+- **Befehl** summiert die Vorsteuerung und den PD-Anteil der Radbefehle vor Rundung und mittelt beide Räder. Die Kompensation ist −100 × PD-Weg / Vorsteuerweg. 100 % bedeutet vollständige rechnerische Aufhebung, negative Werte bedeuten Verstärkung. Der Wert beschreibt Stellbefehle und ist kein Nachweis der mechanischen Bewegung.
+- **Weg** vergleicht Sollweg, Istweg aus den Treiberzählern mit positiver Pitch-Korrektur und horizontalen TOF-Weg. Für die ersten und letzten vier TOF-Proben der Haltephase werden jeweils mindestens zwei gültige Werte benötigt. PowerShell interpoliert die beiden Radreihen auf diese Zeitpunkte und bildet die Differenz der Randmittel. Deshalb ist der Sollweg hier meist kleiner als 10,4 mm. Ist/Soll und TOF/Soll sind vorzeichenbehaftet. Die bestehende Richtungsregression überspringt separat die ersten 300 ms.
+
+`_Null7ms.csv` enthält die Geschwindigkeit `VVor_mm_s` und die getrennten P- und D-Anteile. In `_Rad14ms.csv` stehen `Vorsteuerung_mm` und `PD_mm` für den aktuellen Befehl. Die kumulierten Werte `SollVor_mm` und `PDVor_mm` reichen bis zum vorherigen Befehl des Rads, da die Position vor dem neuen Befehl gelesen wird. Für eine erneute Auswertung die drei Dateien `_Null.csv`, `_Null7ms.csv` und `_Rad14ms.csv` zusammen aufbewahren.
+
+## V3.30 mit Radpositionen je 14 ms und Protokoll 20
+
+Für das Abfangen nach dem Loslassen stehen 2,5 s zur Verfügung. Die Firmware verlangt weiterhin mindestens 250 ms nahe der Senkrechten. Das Fahrzeug gegen Umfallen sichern, die Räder frei rollen lassen und das Ziel während des gesamten Tests fest stehen lassen.
+
+| Phase | Sollpitch | Dauer |
+|---|---|---:|
+| RampePlus → Plus → RueckPlus | 0° → +0,80° → 0° | 800 + 1500 + 800 ms |
+| Pause | 0° | 500 ms |
+| RampeMinus → Minus → RueckMinus | 0° → −0,80° → 0° | 800 + 1500 + 800 ms |
+
+Die Rampen bleiben bei 1°/s. Der Test dauert 6,7 s, für den gesamten Nullabgleich stehen 14,6 s zur Verfügung. Die ersten 300 ms jeder Haltephase bleiben im Protokoll, gehen aber nicht in die Richtungsprüfung ein. Die Spalte `Regression` markiert das jeweilige 1200-ms-Fenster mit 1.
+
+- `_Null7ms.csv` enthält zusätzlich die Position des aktiven Rads vor dem neuen Befehl und während des Profils den Zeitversatz zwischen Taskbeginn und MPU-Abfrage.
+- `_Rad14ms.csv` enthält die abwechselnd gelesenen Treiberzähler mit Zeitstempel des MPU-Takts. Jede Seite hat ihren eigenen Ursprung und normalerweise 14 ms zwischen zwei Messungen. Der erste Wert pro Seite hat noch keine Geschwindigkeit. Die Zähler beschreiben Motorschritte. Schlupf und Schrittverluste lassen sich daraus allein nicht erkennen.
+- `_Null.csv` enthält weiterhin die Radpaar- und TOF-Messungen im 49-ms-Takt. Die 49-ms-Daten dienen auch der Driftprüfung und dem Vergleich mit dem bisherigen Endpunktverfahren.
+
+Für jedes Rad berechnet PowerShell den Rohweg aus der Positionsänderung und den Kippanteil aus dem Radradius von 55 mm mal der Pitch-Änderung in Radiant. `WegPlus_mm` addiert diesen Anteil, `WegMinus_mm` zieht ihn ab. Die Auswertung bestimmt die Steigungen für jedes Rad getrennt und mittelt sie anschließend. Dadurch werden die um 7 ms versetzten Zähler zeitlich korrekt berücksichtigt.
+
+Die TXT-Datei vergleicht beide Vorzeichen mit der TOF-Geschwindigkeit. Ein kleinerer absoluter Fehler bedeutet eine bessere Übereinstimmung mit dem festen Ziel im jeweiligen Zeitfenster. Für die Fahrtfreigabe bleibt ausschließlich die Pluskorrektur aktiv. Die Differenz zwischen Plus- und Minusphase muss weiterhin mindestens 2 mm/s beim korrigierten Radwert und 1 mm beim TOF-Weg erreichen. Es gibt keine automatische Vorzeichenumschaltung.
+
+Zur erneuten Auswertung `LearnDist.cmd -InputFile <Pfad_zur_Rad14ms.csv> -NoClipboard` verwenden. Für den TOF-Vergleich muss die zugehörige `_Null.csv` daneben liegen.
+
+## V3.29 mit langsamer Richtungsprüfung und Protokoll 19
+
+Nach dem Beruhigen verändert die Firmware den Sollpitch automatisch mit 1°/s, also 0,007° je regulärem 7-ms-Takt. Das Fahrzeug während der Prüfung frei rollen lassen und gegen Umfallen sichern. Das Ziel bleibt fest. Die schnelle Balanceregelung und die manuelle Kippprüfung bleiben unverändert.
+
+| Phase | Sollpitch relativ zur Referenz | Dauer |
+|---|---|---:|
+| RampePlus → Plus → RueckPlus | 0° → +0,40° → 0° | 400 + 1000 + 400 ms |
+| Pause | 0° | 500 ms |
+| RampeMinus → Minus → RueckMinus | 0° → −0,40° → 0° | 400 + 1000 + 400 ms |
+
+Die Richtungsprüfung dauert 4,1 s. Für den gesamten Nullabgleich stehen 11 s zur Verfügung. Nur die beiden Haltephasen zählen zur Freigabe. Die Firmware legt je eine Ausgleichsgerade durch den Radweg und den negativen horizontalen TOF-Abstand über der Zeit. Positiver Weg bedeutet Annäherung. Die Differenz Plus minus Minus muss mindestens 2 mm/s für die Radgeschwindigkeit und 1 mm für den aus der Geraden berechneten TOF-Weg erreichen. Die bisherige Rechnung mit Endwerten und TOF-Mittelwerten steht zum Vergleich unter `Alt`. Nach erfolgreichem Nullabgleich folgen wie bisher zwei Rückwärtsfahrten zu je 25 mm.
+
+`_Null7ms.csv` und `_Null.csv` verwenden dieselben Phasennamen. Die TXT-Datei zeigt je Phase die Effektivwerte von P und D sowie die Gyro-Frequenzanalyse. Für 5–60 Hz sind mindestens 50 gleichmäßig verteilte Proben erforderlich, für 1 bis unter 5 Hz mindestens 286. Bei 400 ms beträgt das Frequenzraster etwa 2,5 Hz. Kurze Rampen liefern daher nur eine grobe Frequenzschätzung.
+
+Die Wegangaben pro Phase stammen aus den 49-ms-Proben. Bei den Rampen dient die letzte Probe vor der Rampe als Bezug. Der maximale Gegenweg zeigt, wie weit die Achse zunächst entgegen der erwarteten Richtung ausweicht. Diese Bewegung beeinflusst die Freigabe nicht. Die fünf Fahrphasen werden separat auf P, D und Schwingungen untersucht.
+
+## V3.28 mit Schwingungsanalyse und Protokoll 18
+
+Für den Lernmodus gelten KP = 0,35, KI = 0 und KD = 0,0035 s. Ein gemeinsamer Tiefpass erster Ordnung für beide Räder filtert die korrigierte Gyrodrehrate im D-Zweig mit 12 Hz Grenzfrequenz bei 7 ms Takt. Der Komplementärfilter behält 99,5 % Gyrogewicht während der Motorphase. Die zusätzliche Filterung verändert weder die protokollierte Gyrodrehrate noch die unabhängige Gyrointegration.
+
+Der Richtungstest fordert zuerst +0,40° und anschließend −0,40° für je 1.225 ms an. Die Anstiegsbegrenzung bleibt aktiv. Die Auswertung nutzt die letzten 980 ms jeder Phase. Der Nullabgleich hat insgesamt neun Sekunden Zeit. Die anschließenden zwei Rückwärtsfahrten bleiben bei −25 mm/s und maximal ±0,35° Sollneigung.
+
+### Messergebnisse lesen
+
+PowerShell ergänzt die TXT-Datei und die Kurzdiagnose in der Zwischenablage. Bei einem Abbruch vor der Fahrt wird der vorhandene Nullabgleich ausgewertet.
+
+* **Gyro Z** zeigt je Frequenzband das Maximum in Hz und die geschätzte Sinusamplitude in °/s. Die Bänder umfassen 1 bis unter 5 Hz und 5 bis 60 Hz. Für den Nullabgleich beginnt die Analyse bei 400 ms, für die Fahrt ab der zweiten Probe. Erforderlich sind mindestens 286 gleichmäßig im 7-ms-Takt erfasste Werte. Die Berechnung entfernt den Mittelwert, verwendet ein Hann-Fenster und interpoliert die Spitze zwischen benachbarten Frequenzen. Das angegebene Raster beschreibt die Frequenzauflösung. Ein Maximum allein beweist keine mechanische Resonanz.
+* **RMS P/D** nennt die Effektivwerte der Stellanteile in Mikroschritten vor Rundung, zusammen und je Rad. Berechnet wird jeweils die Wurzel aus dem Mittel der Quadrate aller tatsächlich gesendeten Anteile. Leere Felder zählen nicht mit. Für den Vergleich mit V3.27 beginnt die RMS-Auswertung beim Nullabgleich bei 1.700 ms, bei der Fahrt mit dem ersten Befehl.
+* Gespeicherte `_Null7ms.csv` lassen sich auch ohne angeschlossenes Board erneut auswerten. Dazu im Ordner BALi zum Beispiel `.\LearnDist.cmd -InputFile .\Messdaten\LearnDist_20261227_141035_827_Null7ms.csv` aufrufen. Dieser Aufruf gibt die Kennwerte aus und lässt die Messdateien unverändert.
+
+## V3.27 mit Pitchdiagnose im 7-ms-Takt und Protokoll 17
+
+Im Lernmodus gelten ab Motorfreigabe KP = 0,35, KI = 0 und KD = 0,005 s. Der Komplementärfilter gewichtet den Gyrozweig bei 7 ms mit 99,5 %. Handtest und andere Modi behalten die reguläre Filtereinstellung. Nach Motorstopp wird sie wiederhergestellt.
+
+Bei unruhiger Hand oder einem Abstand außerhalb der Vorschautoleranz beginnt die Stabilisierung erneut. Sobald drei gültige TOF-Werte vorliegen, startet ein neuer Countdown von zwei Sekunden. Kleine Randabweichungen zwischen 87 und 103 mm und eine einzelne fehlende TOF-Probe setzen weiterhin nur den Zähler gültiger Proben zurück. Freigabe erfordert 90 bis 100 mm und mindestens 500 ms ruhige Haltung. Nach insgesamt 30 Sekunden endet die Startphase. B1 und I²C-Fehler brechen weiterhin ab. Nach Motorfreigabe gibt es keinen automatischen Neustart der Motoren.
+
+### Auswertung
+
+* **`_Null7ms.csv`** enthält jeden aufgezeichneten Pitch-Takt vom Motorstart bis zum Ende des Nullabgleichs. Die Datei entsteht auch bei vorzeitigem Abbruch, sofern mindestens ein solcher Takt vorliegt. `ms` zählt ab Freigabe, `dt_ms` ist der tatsächliche MPU-Abstand zur vorigen Probe. Der erste Wert kann 0 ms betragen.
+* `Pitch_Grad` ist der gefilterte Winkel, `PitchAcc_Grad` der Winkel aus den tiefpassgefilterten Beschleunigungsachsen. `GyroZ_korr_Grad_s` enthält die um den Offset korrigierte Drehrate. `PitchSoll_Grad` gibt die zusätzliche Sollneigung an. Den Trimmwert liefert die gleichzeitige 49-ms-Reihe.
+* `Rad` kennzeichnet den bestätigten Stellbefehl. `P_L`, `P_R`, `D_L`, `D_R` enthalten Mikroschritte vor Rundung, je Takt nur für das angesteuerte Rad. Bei `-` gab es keinen Stellbefehl.
+* **`_Null.csv`** enthält weiterhin die Auswertung von Drift, Pitchstreuung, TOF und Nulllagenadaption im 49-ms-Takt. Die Zeit beider Nullreihen bezieht sich auf dieselbe Motorfreigabe.
+* PowerShell integriert ab dem letzten gefilterten Winkel vor der Freigabe die korrigierte Gyrodrehrate mit den tatsächlichen Zeitabständen. `GyroInt_Grad` wird ohne ACC-Korrektur in der Fahrdatei fortgeschrieben, obwohl deren eigene Zeitachse bei 0 ms beginnt. `PitchMinusGyro_Grad` zeigt die Differenz zum gefilterten Winkel. Die Vergleichsrechnung beeinflusst keine Motorbefehle und kann mit der Zeit driften.
+* Für die Vorprüfung rekonstruiert die Firmware den exportierten Gyrowinkel nach dem Stopp aus der auf 0,01 °/s gerundeten Drehrate. Die Vorzeichenprüfung verwendet weiterhin die direkt integrierten Werte.
+
+Die TXT-Zusammenfassung nennt die Anzahl schneller Proben, das längste Folgeintervall, die Anzahl der Abweichungen von 7 ms und die maximale absolute Winkeldifferenz. Für die Analyse eines abgebrochenen Nullabgleichs sind besonders die TXT-Datei und beide Nullreihen hilfreich. Das Rückwärtsprofil aus V3.26 bleibt unverändert.
+
+## V3.26 mit Rückwärtsfahrt und Protokoll 16
+
+`LearnDist.cmd` hält den COM-Port offen und wartet nach jedem Speichern auf die nächste Messung. **Q im Konsolenfenster** beendet die Aufzeichnung im Leerlauf sofort oder nach dem Speichern des bereits begonnenen Datenblocks. Während das Fahrzeug noch fährt, hat der PC noch keinen Block empfangen. Deshalb erst nach dem Empfang der letzten Fahrt Q drücken. Q steuert keine Motoren. Zum Abbruch am Fahrzeug B1 verwenden. Am Ergebnisbildschirm sendet B1 denselben Datensatz erneut. Jede Übertragung erhält eigene Dateien.
+
+Für einen neuen Versuch am Fahrzeug über den Drehknopf zum Menü zurückkehren, neu ausrichten und den Lernmodus starten. Der direkte Aufruf von `LearnDist.ps1` bleibt ohne `-Continuous` einmalig. Die Option `-InputFile` liest immer nur eine Messung.
+
+Das feste Ziel etwa 95 mm horizontal vor dem TOF aufstellen. Hinter dem Fahrzeug Platz lassen. Der Nullabgleich prüft weiterhin beide Richtungen. Nach erfolgreicher Prüfung folgen Halten, Rückwärtsfahrt 1, Bremsen, Rückwärtsfahrt 2 und Ausregeln. Je Abschnitt sind 143 Takte vorgesehen. Der Sollweg inklusive Bremsen beträgt zweimal 25,025 mm vom Ziel weg. Die Sollgeschwindigkeit wechselt zwischen 0 und −25 mm/s. Bei festem Ziel sollte die Entfernung um rund 50 mm zunehmen und `WegTOF_mm` entsprechend negativ werden.
+
+Die obere TOF-Grenze für die Schrägstrecke wächst nur beim Rückwärtstest mit dem geplanten Weg von 120 auf höchstens 175 mm. Die untere Grenze bleibt bei 60 mm. Start, Nullabgleich und DistCtrl behalten ihre bisherigen Grenzen. Der nach vorn gerichtete TOF erkennt keine Hindernisse hinter dem Fahrzeug.
+
+## V3.24 mit Vorsteuerung und Protokoll 15
+
+Der Start folgt weiterhin der Anleitung für V3.23. Erst nach bestätigter Nulllage beginnt das Profil mit fünf Abschnitten zu je 143 Takten. Die Zielwerte sind 0, +25, 0, −25 und 0 mm/s. Die Rampe ändert die Geschwindigkeit alle 7 ms um maximal 0,28 mm/s. Bei voller Freigabe ergeben sich einschließlich Bremsen rechnerisch 25,025 mm hin und 25,025 mm zurück. Der reale Weg kann abweichen. Die Grenzen für Neigung und TOF bleiben aktiv.
+
+Die Rampe gibt jedem Rad einen Weg vor. Der Regler addiert zur Sollneigung aus der Beschleunigung (a/g) eine Korrektur aus dem Geschwindigkeitsfehler. Zusammen sind sie auf ±0,35° begrenzt. Der Pitch-PD korrigiert die Radposition. Der geschätzte Weg aus der Integration von g × Pitch bleibt zu 0 % aufgeschaltet.
+
+* In `_Null.csv` stehen alle 49 ms auch `PitchAcc_Grad` und `GyroZ_korr_Grad_s`. Letzteres ist eine Winkelgeschwindigkeit.
+* In der Fahrt beschreibt `VSoll_mm_s` die Stufe und `VRampe_mm_s` den aktuellen Sollwert für den Geschwindigkeitsfehler. `AVor_mm_s2` und `PitchVor_Grad` beschreiben die Vorsteuerung vor der Begrenzung.
+* `Auf_L` und `Auf_R` sind aus der Rampe rekonstruierte Mikroschritte vor Rundung und Pitchkorrektur. `WegAuf_mm` ist der daraus berechnete mittlere Sollweg. Zum Vergleich dienen `WegAchse_mm` aus den Treiberpositionen und `WegTOF_mm` bei festem Ziel. Die Treiberposition allein belegt keine Fahrzeugbewegung.
 
 ## Vereinfachter Start ab V3.23
 

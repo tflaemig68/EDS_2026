@@ -684,7 +684,11 @@ bool StepperResetPosition(Stepper_t* stepper)
 	uint8_t Addr = stepper->i2cAddress.value;
 	i2c = stepper->i2cBus.i2c;
 	uint8_t befehl = (uint8_t) 0x86;
-	return i2cBurstWrite(i2c, Addr, &befehl, 1) == I2C_OK;
+	// V3.34: Direkt am Busaufruf zaehlen, unabhaengig vom Betriebsmodus.
+	++stepper->resetCalls;
+	bool ok = i2cBurstWrite(i2c, Addr, &befehl, 1) == I2C_OK;
+	if (!ok) ++stepper->resetFailures;
+	return ok;
 }
 
 

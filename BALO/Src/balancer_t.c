@@ -292,6 +292,10 @@ static void StepperIHold(Balancer_t *b, bool OnSwitch)
  * @returns     ---
  */
 static void BalancerInit(Balancer_t *b) {
+    // V3.40: Nur beim Einschalten initialisieren, beim Menuewechsel behalten.
+    b->learnDrive=false;
+    b->learnPitch=(LearnPitchParams){LEARN_KP_DEFAULT, LEARN_KD_DEFAULT, 0.70f};
+    b->learnEditing=false;
 	/* Copy default params */
 	for (int i = 0; i < PARAM_COUNT; i++) {
 		b->ParamValue[i] = defaultParam[i];
@@ -606,13 +610,13 @@ static void ResetObjectFollow(Balancer_t *b)
     b->drivePositionFault = false;
     b->feedbackSpeed = 0;
     b->wheelDtMs = 0;
-    b->pitchBalanceZero = 0; // Kein Uebertrag nach Abbruch, Moduswechsel oder Neustart.
     b->axleSpeed = b->centerSpeed = b->tiltSpeed = 0;
     // Beim Objektverlust keine aufintegrierte Fahrkorrektur uebernehmen.
     if (b->followingObject) b->PID_phi.ISUM = 0.0f;
     b->followingObject = false;
     b->driveBias = b->drivePitch = b->driveSpeed = b->driveRequest = 0.0f;
     b->pendingLeft = b->pendingRight = 0.0f;
+    b->motion = (LearnMotion){0};
     b->tarVelo = b->veloMeas = b->prevDist = 0.0f;
     PIDclear(&b->PID_dist);
     PIDclear(&b->PID_velo);
@@ -643,13 +647,6 @@ static float LimitDrive(float value, float limit)
 
 // V3.21: Beide Fahrmodi verwenden STEP_MM aus dem Raddurchmesser.
 
-// V3.22: Erst nach der Nulllagenpruefung sanft mit gefiltertem v fahren.
-// Ohne I-Anteil, Sollneigung auch beim Abbremsen auf +/-0.5 Grad begrenzen.
-void LearnVelocityRequest(Balancer_t *b)
-{
-    b->driveRequest = LimitDrive((b->tarVelo - b->feedbackSpeed) * 0.00012f, DIAG_PITCH_RAD);
-}
-
 // 7 ms: Zum Beschleunigen muss der Schwerpunkt zuerst in Fahrtrichtung
 // kippen. Bei positivem Sollwinkel und aufrechtem Fahrzeug setzt der
 // Pitchregler die Raeder kurz zurueck. Erst das Abfangen erzeugt Vortrieb.
@@ -663,23 +660,11 @@ static void IntegrateWheelTravel(Balancer_t *b, float pitch)
     float tilt = LimitDrive(pitch, fabsf(b->ParamValue[a_pClamp]));
     // Kleinwinkelschaetzung der Schwerpunktsbeschleunigung g * pitch.
     // Radgeber stuetzen die Geschwindigkeit langfristig gegen Drift.
-    float limit = fminf(fabsf(b->ParamValue[a_vMax]),
-                        b->TaskMode == M_LearnDistCtrl ? 50.0f : DRIVE_SPEED_MM_S);
-    b->driveSpeed = LimitDrive(b->driveSpeed + 9810.0f * tilt * TA_INNER, limit);
-    // V3.8: Nur den zusaetzlichen Beschleunigungsanteil ausblenden.
-    // Die Integration von g * Pitch bleibt als eigener Messkanal aktiv.
-    bool diagnostic = b->TaskMode == M_LearnDistCtrl;
-    float accel = diagnostic ? 0.0f : b->ParamValue[a_pitchAccel];
-    float speed = LimitDrive(b->driveSpeed + tilt * accel * TA_INNER, limit);
-    // V3.22: Volles Modell protokollieren, im Lernlauf 0 % einspeisen.
-    // Beide Raeder sammeln 7-ms-Anteile bis zu ihrem eigenen 14-ms-Befehl.
-    float steps = speed * TA_INNER / STEP_MM;
-    if (diagnostic)
-    {
-        b->diagL.unsent += steps;
-        b->diagR.unsent += steps;
-        steps *= LEARN_FEED;
-    }
+    // Nur DistCtrl: der Standtest hat einen eigenen Integrator.
+    float limit=fminf(fabsf(b->ParamValue[a_vMax]),DRIVE_SPEED_MM_S);
+    b->driveSpeed=LimitDrive(b->driveSpeed+9810.0f*tilt*TA_INNER,limit);
+    float speed=LimitDrive(b->driveSpeed+tilt*b->ParamValue[a_pitchAccel]*TA_INNER,limit);
+    float steps=speed*TA_INNER/STEP_MM;
     b->pendingLeft += steps;
     b->pendingRight += steps;
 }
@@ -714,46 +699,83 @@ static int16_t DrivePosition(int16_t actual, float correction, float *pending)
     return (int16_t)(uint16_t)(actual + travel);
 }
 
-// V3.11: Eigener PD im Lernmodus. Positive Drehung um Z erhoeht
-// atan2(Y,-X). Die Achse muss in Fallrichtung nachfahren. Deshalb
-// positives Vorzeichen bei Ist-Soll. Kein D-Sprung beim Sollwertwechsel.
-static void InitDiagnosticPitch(PIDContr_t *pid)
+// V3.38 B: Nur im D-Zweig des Standtests. Bei 7 ms sinkt die
+// Gruppenlaufzeit fuer tiefe Frequenzen von ca. 10 auf 3 ms.
+// Ein Zustand pro Fahrzeug, da der Stellbefehl zwischen L und R wechselt.
+static float LearnFilterD(const LearnPitchParams *params, float previous, float rate)
 {
-    // V3.21: Fester Arbeitspunkt aus V3.20. Kein Flash-Abgleich.
-    PID.init(pid, 0.45f, 0.0f, 0.003f, TA_INNER);
+    return previous + params->alpha * (rate - previous);
 }
 
-static float DiagnosticPD(const PIDContr_t *pid, float error, float gyroDeg, WheelDiag_t *w)
+// V3.36: Eigener innerer Kreis, positive Neigung -> Achse in Fallrichtung.
+// Die Geschwindigkeit bleibt bei a=0 erhalten. Der Sollweg beider Raeder
+// wird ab dem gemeinsamen IC-Reset kontinuierlich und ohne Rundung gefuehrt.
+static int16_t LearnAdvance(const LearnPitchParams *params, LearnMotion *m, float pitch, float gyroDps,
+                            float dt, int16_t actual, float feedAccel)
 {
-    // MPU liefert Grad/s. KD in Sekunden braucht rad/s, keine weitere
-    // Differenzbildung und keine Division durch die Taskzeit.
-    float p = rad2step * pid->KP * error;
-    float d = rad2step * pid->KD * (gyroDeg * 0.01745329252f);
-    w->p = p;
-    w->d = d;
-    return p + d;
-}
-
-// Erst nach bestaetigtem Schreiben den Zielwert protokollieren.
-// Den rechnerischen Integrationsweg im selben Radtakt wie den PID
-// bilanzieren. Protokolliert wird der Modellweg vor der Gewichtung.
-static bool SendBalancePosition(Balancer_t *b, Stepper_t *motor, int16_t target,
-                                float pid, WheelDiag_t *w)
-{
-    bool ok = StepperSetPos(motor, target);
-    if (b->TaskMode != M_LearnDistCtrl) return true;
-    if (!ok)
+    m->p=params->kp*pitch;
+    m->d=params->kd*gyroDps*0.01745329252f;
+    // V3.43: Rampenbeschleunigung als Vorsteuerung vor allen Grenzen.
+    // Der Pitch-PD bleibt aktiv, keine zweite Integration des Fahrweges.
+    float request=m->p+m->d+feedAccel;
+    m->a=LimitDrive(request,LEARN_A_MAX);
+    m->limits=m->a!=request ? 1u : 0u;
+    float old=m->v, next=old+m->a*dt;
+    m->v=LimitDrive(next,LEARN_V_MAX);
+    if (m->v!=next) m->limits|=2u;
+    // V3.37: Vorlauf aus der ungerundeten Trapezintegration abschaetzen.
+    // Bei Ueberschreitung nur die nach aussen gerichtete Bewegung bremsen.
+    // Die Korrektur waechst stetig mit dem Ueberhang und darf weder
+    // das Vorzeichen umkehren noch die Beschleunigungsgrenze umgehen.
+    float candidate=m->v;
+    m->rawLead=m->pos+0.5f*(old+candidate)*dt/STEP_MM-actual;
+    float excess=m->rawLead-LimitDrive(m->rawLead,LEARN_LEAD);
+    if (excess!=0)
     {
-        b->drivePositionFault = true;
-        return false;
+        m->limits|=4u;
+        if (excess*candidate>0)
+        {
+            float brake=LimitDrive(excess*STEP_MM/LEARN_TRACK_S,fabsf(candidate));
+            m->v=old+LimitDrive(candidate-brake-old,LEARN_A_MAX*dt);
+        }
     }
-    w->target = target;
-    w->valid = true;
-    w->pid += pid;
-    w->integrated += w->unsent;
-    w->unsent = 0;
-    ++w->commands;
-    return true;
+    m->correction=m->v-candidate;
+    m->dv=m->v-old;
+    // Positionsintegrator rueckfuehren, kein aufgestauter Weg bei Blockade.
+    float position=m->pos+0.5f*(old+m->v)*dt/STEP_MM;
+    m->pos=actual+LimitDrive(position-actual,LEARN_LEAD);
+    return (int16_t)lroundf(m->pos);
+}
+
+// Die Initialnull und die Wegwache (+/-20 mm) halten beide Zaehler
+// weit vom 16-Bit-Ueberlauf. Keine zusaetzliche Rotation im Standtest.
+static void LearnMotorTick(Balancer_t *b, float pitch)
+{
+    bool right=b->stepRenable;
+    Stepper_t *motor=right ? b->pStepR : b->pStepL;
+    int16_t *actual=right ? &b->curMotR : &b->curMotL;
+    WheelDiag_t *w=right ? &b->diagR : &b->diagL;
+    uint32_t ms=b->motion.started ? b->pIMU->sampleDtMs : 7u;
+    if (!ms || ms>21 || !isfinite(b->learnGyroD))
+    {
+        b->motion.fault="MPU-Takt oder Gyro"; // LearnTick stoppt im selben Durchlauf.
+        return;
+    }
+    if (!ReadBalancePosition(b,motor,actual)) return;
+    if (fabsf(*actual*STEP_MM)>20.0f) { b->motion.fault="Istweg >20 mm"; return; }
+    // Anlauframpe nur fuer P, D und Sturzschutz bleiben voll wirksam.
+    if (b->learnCatchTicks<20)
+        pitch=LimitDrive(pitch,(0.5f+0.225f*b->learnCatchTicks++)*0.017453293f);
+    float dt=ms*0.001f;
+    float feed=b->learnDrive ? (b->learnVref-b->learnPrevRef)/dt : 0;
+    b->learnPrevRef=b->learnVref;
+    int16_t target=LearnAdvance(&b->learnPitch,&b->motion,pitch,b->learnGyroD,dt,*actual,feed);
+    b->motion.started=true;
+    if (fabsf(target*STEP_MM)>20.0f) { b->motion.fault="Sollweg >20 mm"; return; }
+    if (!StepperSetPos(motor,target)) { b->drivePositionFault=true; return; }
+    w->target=target;
+    w->commands=1;
+    b->stepRenable=!right;
 }
 
 /**
@@ -802,8 +824,8 @@ static void BalancerUpdatePitch(Balancer_t *b) {
         b->diagL = b->diagR = (WheelDiag_t){0};
         if (b->TaskMode == M_LearnDistCtrl)
         {
-            InitDiagnosticPitch(&b->diagPitch);
             b->learnCatchTicks = 0;
+            b->learnGyroD = 0.0f;
         }
 	    StepperIHold(b, true);					//IHold switched on
         bool resetL = StepperResetPosition(b->pStepL);
@@ -820,6 +842,9 @@ static void BalancerUpdatePitch(Balancer_t *b) {
 		b->tarPosR = 0;
 
         BalancerConfigurePitch(b);
+        // V3.27: Erst bei Motorfreigabe den Einfluss der Radbeschleunigung
+        // auf den Pitch reduzieren. Handtest und andere Modi unveraendert.
+        if (b->TaskMode == M_LearnDistCtrl) b->pIMU->pitchFilt = 0.995f;
 		PID.init(&b->PID_phi,
 				 b->ParamValue[a_piKP], b->ParamValue[a_piKI],
 				 b->ParamValue[a_piKD], TA_INNER);
@@ -851,8 +876,17 @@ static void BalancerUpdatePitch(Balancer_t *b) {
         return;
     }
 
-	float pitch = b->pIMU->pitch;
-
+	// Auch in Takten ohne Stellbefehl aktualisieren. Pitchfusion, Export
+    // und Gyrointegration behalten die ungefilterte korrigierte Rate.
+    if (b->TaskMode == M_LearnDistCtrl)
+    {
+        b->learnGyroD = LearnFilterD(&b->learnPitch,b->learnGyroD, b->pIMU->gyro[2] - b->pIMU->gyroOffset);
+        // V3.36: Auch bei Pitch null weiterintegrieren. Kein Distanz-PI,
+        // Geschwindigkeits-PI oder direkter Schritt-PD in diesem Modus.
+        LearnMotorTick(b,b->pIMU->pitch);
+        return;
+    }
+    float pitch = b->pIMU->pitch;
 
 
 	if (fabs(pitch) > PITCH_FALL_RAD)
@@ -906,34 +940,14 @@ static void BalancerUpdatePitch(Balancer_t *b) {
 	if (b->activeMove) {
         // Nur bei gueltigem Ziel mit dem begrenzten Neigungssollwert regeln.
         bool drive = IsDistanceMode(b->TaskMode) && b->followingObject;
-        // V3.22: Nur PD und g*Pitch um die gelernte Lage korrigieren.
-        // TOF, Sturzerkennung und Kippgeschwindigkeit nutzen den realen Winkel.
-        if (b->TaskMode == M_LearnDistCtrl) pitch -= b->pitchBalanceZero;
-        // Den ermittelten Nullpunkt nur in der Fahrt verwenden. Die
-        // Sturzerkennung arbeitet weiterhin mit dem unveraenderten MPU-Wert.
         if (drive)
         {
             pitch -= b->driveBias;
             IntegrateWheelTravel(b, pitch);
         }
         float error = drive ? pitch - b->drivePitch : pitch;
-        float setPitch;
-        if (b->TaskMode == M_LearnDistCtrl)
-        {
-            WheelDiag_t *w = b->stepRenable ? &b->diagR : &b->diagL;
-            // V3.23: Bei bis zu 5 Grad Handlage den P-Sprung abfangen.
-            // Mit 0.5 Grad beginnen, in 20 Motor-Takten auf 5 Grad oeffnen.
-            // Gyro-Daempfung und Sturzschutz bleiben voll wirksam.
-            if (b->learnCatchTicks < 20)
-            {
-                float cap = (0.5f + 0.225f * b->learnCatchTicks++) * 0.017453293f;
-                error = LimitDrive(error, cap);
-            }
-            setPitch = DiagnosticPD(&b->diagPitch, error, b->pIMU->gyro[2] - b->pIMU->gyroOffset, w);
-        }
-        else
-            setPitch = drive ? DrivePitchCorrection(&b->PID_phi, error)
-                             : (float)rad2step * PID.run(&b->PID_phi, error);
+        float setPitch = drive ? DrivePitchCorrection(&b->PID_phi, error)
+                               : (float)rad2step * PID.run(&b->PID_phi, error);
 
 		// Rotation ramp
 		if (b->rampRot < 1.0f) {
@@ -967,7 +981,7 @@ static void BalancerUpdatePitch(Balancer_t *b) {
                 : b->TaskMode == M_FollowRoute
                     ? (int16_t)(uint16_t)(b->curMotR + lroundf(setPitch) + (int32_t)turn)
                     : (int16_t)(setPitch + b->tarPosR);
-            if (!SendBalancePosition(b, b->pStepR, b->posMotR, setPitch, &b->diagR)) return;
+            (void)StepperSetPos(b->pStepR, b->posMotR);
 			b->stepRenable = false;
 			//setLED(RED_on);
 		} else {
@@ -986,7 +1000,7 @@ static void BalancerUpdatePitch(Balancer_t *b) {
                 : b->TaskMode == M_FollowRoute
                     ? (int16_t)(uint16_t)(b->curMotL + lroundf(setPitch) - (int32_t)turn)
                     : (int16_t)(setPitch + b->tarPosL);
-            if (!SendBalancePosition(b, b->pStepL, b->posMotL, setPitch, &b->diagL)) return;
+            (void)StepperSetPos(b->pStepL, b->posMotL);
 			b->stepRenable = true;
 		}
 	}
@@ -1222,9 +1236,6 @@ static void UpdateDriveFeedback(Balancer_t *b, uint16_t rawDist, int16_t curPosL
     b->prevPosR = curPosR;
     b->veloMeas = 0.5f * (b->veloL + b->veloR);
 
-    // 49 ms: Drehzahlschwankungen der abwechselnd angesteuerten Raeder
-    // filtern. Die Rohwerte fuer die Wegdiagnose bleiben unveraendert.
-    if (b->TaskMode == M_LearnDistCtrl) vMax = fminf(vMax, 50.0f);
     // V3.21: Treiber messen die Drehung relativ zum Rahmen. Positive
     // Vorneigung dreht den Rahmen in positiver Rollrichtung. Im Versuch
     // mit TOF gegenpruefen, bevor diese Annahme auch in DistCtrl gilt.
@@ -1235,36 +1246,19 @@ static void UpdateDriveFeedback(Balancer_t *b, uint16_t rawDist, int16_t curPosL
         b->axleSpeed += WHEEL_RADIUS_MM * omega;
     b->tiltSpeed = CENTER_ABOVE_AXLE_MM * omega;
     b->centerSpeed = b->axleSpeed + b->tiltSpeed;
+    // V3.36: Im Standtest nur Messwerte, keine Rueckwirkung auf den PD.
+    if (b->TaskMode==M_LearnDistCtrl) return;
     // Eine kleine konstante Neigung erzeugt bei g * pitch einen bleibenden
     // Geschwindigkeitsfehler. Nur den langsamen Anteil des Modellfehlers
     // nachfuehren. Die Korrektur bleibt fluechtig und wird bei Zielverlust geloescht.
     const float biasLimit = DRIVE_BIAS_LIMIT_RAD; // 1.72 Grad, keine Aenderung der Sturzgrenze
     float innovation = b->centerSpeed - b->driveSpeed;
-    // Lernversuche mit festem MPU-Nullpunkt vergleichen. Nur DistCtrl
-    // fuehrt den zusaetzlichen Bias waehrend der Fahrt nach.
-    if (b->TaskMode == M_LearnDistCtrl) b->driveBias = 0.0f;
-    else if (!first && fabsf(pitch) < 0.05f && fabsf(b->driveSpeed) < vMax)
+    if (!first && fabsf(pitch) < 0.05f && fabsf(b->driveSpeed) < vMax)
     {
         b->driveBias = LimitDrive(b->driveBias - 0.00009f * LimitDrive(innovation, 25.0f), biasLimit);
     }
     b->driveSpeed += (dt / (0.14f + dt)) * innovation;
     b->driveSpeed = LimitDrive(b->driveSpeed, vMax);
-    // V3.21: Der Lernlauf erhaelt sein Geschwindigkeitsprofil aus LearnTick.
-    if (b->TaskMode == M_LearnDistCtrl)
-    {
-        // Als Messwert weiterfuehren. Waehrend des Trimmens bleibt v-Soll aus.
-        b->feedbackSpeed += dt / (0.100f + dt) * (b->driveSpeed - b->feedbackSpeed);
-        WheelDiag_t *wheels[] = { &b->diagL, &b->diagR };
-        int16_t positions[] = { curPosL, curPosR };
-        for (unsigned i = 0; i < 2; ++i)
-        {
-            WheelDiag_t *w = wheels[i];
-            w->delta = first ? 0 : (int16_t)(positions[i] - w->previous);
-            w->previous = positions[i];
-            w->error = w->valid ? (int16_t)(w->target - positions[i]) : 0;
-        }
-        return;
-    }
     b->tarVelo = LimitDrive(b->tarVelo, vMax);
 
     // Aus dem Geschwindigkeitsfehler eine Sollneigung statt direkter
@@ -1283,6 +1277,10 @@ static void UpdateDriveFeedback(Balancer_t *b, uint16_t rawDist, int16_t curPosL
 // Beide Richtungen aus dem Stillstand sowie das Bremsen am Ziel testen.
 bool BalancerCheckDriveSigns(const Balancer_t *b, TaskModus mode)
 {
+    if (mode==M_LearnDistCtrl && (b->learnEditing ||
+        !(b->learnPitch.kp>=LEARN_KP_MIN && b->learnPitch.kp<=LEARN_KP_MAX) ||
+        !(b->learnPitch.kd>=LEARN_KD_MIN && b->learnPitch.kd<=LEARN_KD_MAX)))
+        return false;
     if (b->pStepL->rotationDirection.value == b->pStepR->rotationDirection.value)
         return false;
     for (int dir = -1; dir <= 1; dir += 2)
@@ -1291,58 +1289,56 @@ bool BalancerCheckDriveSigns(const Balancer_t *b, TaskModus mode)
         test.TaskMode = mode;
         test.diagL = test.diagR = (WheelDiag_t){0};
         ResetObjectFollow(&test);
-        if (mode == M_LearnDistCtrl) InitDiagnosticPitch(&test.PID_phi);
-        else PIDclear(&test.PID_phi);
-        test.distSetpoint = mode == M_LearnDistCtrl ? LEARN_MID_MM : FOLLOW_TARGET_MM;
-        UpdateDriveFeedback(&test, (uint16_t)(test.distSetpoint + dir * 10), 0, 0, 0, 0, true);
-        // V3.21: Auch im Test den realen Geschwindigkeitsregler anregen.
         if (mode == M_LearnDistCtrl)
         {
-            test.tarVelo = dir * LEARN_SPEED_MM_S;
-            LearnVelocityRequest(&test);
+            // V3.42: Nur lokale Tests, keine realen Kippwinkel oder Motorbefehle.
+            // Kp ist oben auf den positiven Bereich geprueft. Bei 20 % von
+            // a_max ergeben vier 7-ms-Takte ca. 1,09 Mikroschritte. So wird
+            // der P-Test auch bei Kp=4000 nicht auf null gerundet.
+            const float angleAtLimit=LEARN_A_MAX/b->learnPitch.kp;
+            const float signAngle=0.20f*angleAtLimit;
+            for (int gyro=0;gyro<2;++gyro)
+            {
+                LearnMotion m={0};
+                float rate=LearnFilterD(&b->learnPitch,0,dir*20.0f);
+                int16_t target=0;
+                for (int k=0;k<4;++k)
+                    target=LearnAdvance(&b->learnPitch,&m,gyro ? 0 : dir*signAngle,gyro ? rate : 0,TA_INNER,0,0);
+                if (dir*target<=0 || dir*m.v<=0) return false;
+                float v=m.v;
+                LearnAdvance(&b->learnPitch,&m,0,0,TA_INNER,target,0);
+                if (m.v!=v) return false;
+            }
+            // V3.42: 10 % Reserve ueber a_max, damit auch bei Rundung
+            // alle drei Grenzen (a, v und Vorlauf) sicher angesprochen werden.
+            const float limitAngle=1.10f*angleAtLimit;
+            LearnMotion blocked={.v=dir*LEARN_V_MAX,.pos=dir*LEARN_LEAD};
+            if (LearnAdvance(&b->learnPitch,&blocked,dir*limitAngle,0,TA_INNER,0,0)!=dir*LEARN_LEAD ||
+                blocked.limits!=7 || dir*blocked.v<=0 || dir*blocked.correction>=0 ||
+                fabsf(blocked.dv)>LEARN_A_MAX*TA_INNER+0.001f) return false;
+            continue;
         }
+        PIDclear(&test.PID_phi);
+        test.distSetpoint = mode == M_LearnDistCtrl ? LEARN_MID_MM : FOLLOW_TARGET_MM;
+        UpdateDriveFeedback(&test, (uint16_t)(test.distSetpoint + dir * 10), 0, 0, 0, 0, true);
         if (!(dir * test.tarVelo > 0 && dir * test.driveRequest > 0)) return false;
 
         // Zuerst muss die Achse kurz GEGEN die Sollneigung rollen.
         IntegrateWheelTravel(&test, 0);
-        // Beide Drehrichtungen mit reinem Gyroanteil bis zum gerundeten
-        // Motorbefehl testen. Die reale MPU wird separat in LearnReady geprueft.
-        if (mode == M_LearnDistCtrl)
-        {
-            float rest = 0;
-            float gyroOnly = DiagnosticPD(&test.PID_phi, 0, dir * 20.0f, &test.diagL);
-            if (dir * DrivePosition(0, gyroOnly, &rest) <= 0) return false;
-        }
-        float start = mode == M_LearnDistCtrl
-            ? DiagnosticPD(&test.PID_phi, -test.drivePitch, 0, &test.diagL)
-            : DrivePitchCorrection(&test.PID_phi, -test.drivePitch);
+        float start = DrivePitchCorrection(&test.PID_phi, -test.drivePitch);
         if (!(dir * test.drivePitch > 0 && dir * start < 0)) return false;
 
         // Beim Abfangen muss die Neigung beide Raeder in Fallrichtung treiben.
         float tilt = dir * 0.02f;
         IntegrateWheelTravel(&test, tilt);
-        float correction = mode == M_LearnDistCtrl
-            ? DiagnosticPD(&test.PID_phi, tilt - test.drivePitch, 0, &test.diagL)
-            : DrivePitchCorrection(&test.PID_phi, tilt - test.drivePitch);
+        float correction = DrivePitchCorrection(&test.PID_phi, tilt - test.drivePitch);
         if (!(dir * test.driveSpeed > 0 && dir * correction > 0)) return false;
-        // Vor Freigabe den tatsaechlich aufgeschalteten Anteil pruefen.
-        if (mode == M_LearnDistCtrl)
-        {
-            // Der Modellweg muss existieren, darf aber keinen Motor erreichen.
-            if (dir * test.diagL.unsent <= 0 || dir * test.diagR.unsent <= 0 ||
-                test.pendingLeft != 0 || test.pendingRight != 0) return false;
-        }
-        else if (!(dir * test.pendingLeft > 0 && dir * test.pendingRight > 0)) return false;
+        if (!(dir * test.pendingLeft > 0 && dir * test.pendingRight > 0)) return false;
         int16_t left = DrivePosition(0, correction, &test.pendingLeft);
         int16_t right = DrivePosition(0, correction, &test.pendingRight);
         if (dir * left <= 0 || dir * right <= 0) return false;
 
         UpdateDriveFeedback(&test, (uint16_t)test.distSetpoint, left, right, 0, bala.DistCtrlTaskTick, true);
-        if (mode == M_LearnDistCtrl)
-        {
-            test.tarVelo = 0;
-            LearnVelocityRequest(&test);
-        }
         if (!(dir * test.veloL > 0 && dir * test.veloR > 0 &&
               test.tarVelo == 0 && dir * test.driveRequest < 0)) return false;
     }
@@ -1371,7 +1367,9 @@ static void BalancerUpdateDist(Balancer_t *b, uint32_t now)
     bool fresh = tof->TOF_measuringage == 0;
     if (!fresh && !b->followingObject) return;
     uint16_t rawDist = tof->distanceFromTOF;
-    if (rawDist > FOLLOW_MAX_MM || rawDist <= b->ParamValue[a_distBlind])
+    // V3.36: Keine Erweiterung des Fangbereichs im Standtest.
+    unsigned rangeLimit = FOLLOW_MAX_MM;
+    if (rawDist > rangeLimit || rawDist <= b->ParamValue[a_distBlind])
     {
         ResetObjectFollow(b);
         return;
@@ -1463,6 +1461,7 @@ static int modif;
 /* Leave the active mode without resetting device discovery or tuning. */
 void BalancerReturnToMenu(Balancer_t *b)
 {
+    b->learnEditing = false;
     b->TaskMode = M_CheckI2cSlaves;
     if ((b->devMask & (DevStepL | DevStepR)) == (DevStepL | DevStepR))
     {
@@ -1480,6 +1479,46 @@ void BalancerReturnToMenu(Balancer_t *b)
     ResetObjectFollow(b);
     b->ParamValue[a_MODE] = 0;
     oldButtPos = modif = 0;
+}
+
+// V3.41: Beide Werte vor der Vorpruefung anzeigen. Gelb markiert
+// den aktiven Wert. Beim Drehen nur dessen Zeile neu zeichnen.
+static void LearnShowGain(const Balancer_t *b, bool kd)
+{
+    char line[20];
+    snprintf(line,sizeof line,"%s  %5d",kd ? "Kd" : "Kp",
+             (int)(kd ? b->learnDraft.kd : b->learnDraft.kp));
+    tftPrintColor(line,8,kd ? 44 : 26,kd==b->learnEditKd ? tft_YELLOW : tft_CYAN);
+}
+
+static void LearnSelectGain(Balancer_t *b, bool kd)
+{
+    b->learnEditKd=kd;
+    oldButtPos=kd ? ((int)b->learnDraft.kd-LEARN_KD_MIN)/LEARN_KD_STEP
+                  : ((int)b->learnDraft.kp-LEARN_KP_MIN)/LEARN_KP_STEP;
+    setRotaryPosition(oldButtPos);
+    LearnShowGain(b,false);
+    LearnShowGain(b,true);
+    // V3.42: Editor und Anzeige teilen dieselben Grenzen. Linke
+    // Leerstellen ueberschreiben beim Wechsel die laengere Kp-Zeile.
+    char range[21];
+    snprintf(range,sizeof range,"%5d..%5d +/-%3d",
+             kd ? LEARN_KD_MIN : LEARN_KP_MIN,
+             kd ? LEARN_KD_MAX : LEARN_KP_MAX,
+             kd ? LEARN_KD_STEP : LEARN_KP_STEP);
+    tftPrintColor(range,0,64,tft_CYAN);
+    tftPrintColor(kd ? "Druck: Vorpruefung" : "Druck: weiter Kd  ",8,84,tft_GREEN);
+    // Keine zweite Bestaetigung durch Prellen beim Seitenwechsel.
+    (void)getRotaryPushButton();
+}
+
+void BalancerBeginLearnEdit(Balancer_t *b)
+{
+    b->learnEditing=true;
+    b->learnDraft=b->learnPitch;
+    setLED(BLUE);
+    tftPrintColor("B1: Zurueck",8,100,tft_CYAN);
+    LearnSelectGain(b,false);
 }
 
 /**
@@ -1508,7 +1547,38 @@ static void BalancerParamEdit(Balancer_t *b) {
 	const int yLine = 14;
 	char strT[32];
 
-	ButtPos = getRotaryPosition();
+    // V3.41: Erst nach der Kd-Bestaetigung beide Werte uebernehmen.
+    // Bis dahin bleiben Laufparameter, normale PID und Flash unangetastet.
+    if (b->TaskMode == M_LearnDistCtrl) {
+        if (!b->learnEditing) return;
+        bool kd=b->learnEditKd;
+        int low=kd ? LEARN_KD_MIN : LEARN_KP_MIN;
+        int step=kd ? LEARN_KD_STEP : LEARN_KP_STEP;
+        int maxIndex=((kd ? LEARN_KD_MAX : LEARN_KP_MAX)-low)/step;
+        int index=getRotaryPosition();
+        if (index<0 || index>maxIndex) {
+            index=index<0 ? 0 : maxIndex;
+            setRotaryPosition(index);
+        }
+        if (index!=oldButtPos) {
+            if (kd) b->learnDraft.kd=low+index*step;
+            else b->learnDraft.kp=low+index*step;
+            LearnShowGain(b,kd);
+            oldButtPos=index;
+        }
+        if (getRotaryPushButton()==1) {
+            if (!kd) {
+                LearnSelectGain(b,true);
+                return;
+            }
+            b->learnPitch=b->learnDraft;
+            b->learnEditing=false;
+            setRotaryPosition(0);
+            oldButtPos=0;
+        }
+        return;
+    }
+    ButtPos = getRotaryPosition();
 
 	// Button press: cycle to next parameter
 	if (getRotaryPushButton()) {

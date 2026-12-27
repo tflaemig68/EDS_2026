@@ -35,7 +35,7 @@
  ******************************************************************************
  */
 
-#define SW_Version "Bala-V3.23"
+#define SW_Version "Bala-V3.43"
 
 // V3.17: Balancer 2026 Rev. 1.1, X nach vorn. Hebelarme ab Radachse,
 // Y ab Boden. Achshoehe 55 mm und Raddurchmesser laut Tabelle 110 mm.
@@ -207,19 +207,32 @@ typedef enum {
 /* Forward declaration so member function pointers can take Balancer_t* */
 typedef struct Balancer Balancer_t;
 
-// V3.8: Anteile der abwechselnden 14-ms-Befehle je Rad sammeln.
-// Die Differenz zum letzten Ziel wird erst beim naechsten Lesen gebildet.
+// V3.36: Bestaetigter Befehl je Seite fuer den synchronen Export.
 typedef struct {
-    float pid, integrated, unsent;
-    float p, i, d;  //!< V3.10: Stellanteile je Rad und Messintervall [Mikroschritte]
-    int16_t target, previous, delta, error;
+    int16_t target;
     uint8_t commands;
-    bool valid;
 } WheelDiag_t;
-// V3.22: Auch nach der Identifikation bleibt der Modellweg abgekoppelt.
-#define LEARN_FEED 0.0f
-#define LEARN_SPEED_MM_S 10.0f
-#define DIAG_PITCH_RAD 0.00610865238f  // 0.35 Grad
+// V3.40: Eigener RAM-Parametersatz des Standtests, unabhaengig von
+// ParamValue und den gespeicherten Abstandsparametern. V3.41: Kp und Kd editierbar.
+// V3.42: Bereich und Schrittweite gelten auch fuer die TFT-Beschriftung.
+enum { LEARN_KP_MIN=4000, LEARN_KP_MAX=22000, LEARN_KP_STEP=250,
+       LEARN_KP_DEFAULT=6000,
+       LEARN_KD_MIN=800, LEARN_KD_MAX=1800, LEARN_KD_STEP=50,
+       LEARN_KD_DEFAULT=1400 };
+typedef struct {
+    float kp, kd, alpha;
+} LearnPitchParams;
+#define LEARN_A_MAX 1500.0f // mm/s^2 einschliesslich Vorlaufkorrektur
+#define LEARN_V_MAX 60.0f   // mm/s, maximal 7.8 Schritte in 14 ms
+#define LEARN_LEAD 16       // Mikroschritte relativ zur IC-Position
+#define LEARN_TRACK_S 0.028f // Rueckfuehrzeit: zwei Radtakte
+typedef struct {
+    float dv, correction, rawLead; // Delta v, Korrektur [mm/s], Vorlauf vor Begrenzung [Schritte]
+    float a, v, pos, p, d; // mm/s^2, mm/s, Mikroschritte, P/D in mm/s^2
+    uint8_t limits;        // Bit 0: a, Bit 1: v, Bit 2: Positionsvorlauf
+    bool started;
+    const char *fault; // Diagnose bis zum Motorstopp
+} LearnMotion;
 
 /**
  * @brief   Central aggregate object of the balancer features.
@@ -258,7 +271,6 @@ struct Balancer {
 
 	/* ---------- Operating variables/stated/modes ---------- */
     WheelDiag_t diagL, diagR;
-    PIDContr_t diagPitch;    //!< Eigener Testregler, normale PID-Parameter bleiben erhalten
     uint32_t wheelMs, rangeMs; //!< Getrennte Zeitstempel fuer Rad und TOF
     uint32_t wheelDtMs;       //!< Reales Radintervall, erste Messung = 0
     float feedbackSpeed;      //!< Gedaempfte Rueckmeldung [mm/s]
@@ -267,7 +279,7 @@ struct Balancer {
     float pendingLeft;      //!< Travel since last left command [microsteps]
     float pendingRight;     //!< Travel since last right command [microsteps]
     bool drivePositionFault; //!< Keine frische Radposition im Abstandsregler
-    bool followingObject;    //!< Objekt im gueltigen Messbereich bis 120 mm
+    bool followingObject;    //!< Objekt im gueltigen Messbereich des Modus
     float distSetpoint;		//!< Target distance [mm]
 	float tarVelo;          //!< Clamped target velocity [mm/s] (PID_dist out)
 	float veloMeas;         //!< Mean stepper velocity [mm/s]
@@ -310,10 +322,17 @@ struct Balancer {
 	uint32_t DispTaskTick;			//!< Display refresh tick
 	uint32_t DistCtrlTaskTick; 		//!< Outer (distance) control loop tick
 
-    float learnSpeedLimit;  //!< Geschwindigkeit der aktuellen Lernrampe [mm/s]
+    // V3.43: Separater Fahrversuch, im Stand bleibt die Vorsteuerung null.
+    bool learnDrive;
+    float learnVref, learnPrevRef;
+    LearnPitchParams learnPitch;
+    LearnPitchParams learnDraft; // V3.41: B1 verwirft beide Aenderungen
+    bool learnEditKd;
+    bool learnEditing; // Nur vor der Vorpruefung, Motoren aus
+    LearnMotion motion; // Nur M_LearnDistCtrl, gemeinsamer Sollweg nach Initialreset
     float driveBias;        //!< Langsamer Abgleich Neigung zu Radbewegung [rad]
+    float learnGyroD; // Gemeinsamer D-Tiefpass fuer beide Raeder [Grad/s]
     uint8_t learnCatchTicks; // V3.23: begrenzter P-Anteil beim ersten Abfangen
-    float pitchBalanceZero; // V3.22: RAM-Trimmwinkel [rad], nur M_LearnDistCtrl
     float axleSpeed, centerSpeed; // V3.21: getrennte Schaetzwerte [mm/s]
     float tiltSpeed;        //!< Anteil aus Kippbewegung an der Geschwindigkeit [mm/s]
     float prevDrivePitch;   //!< MPU-Winkel beim letzten frischen TOF-Wert [rad]
@@ -350,7 +369,7 @@ struct Balancer {
 extern const Balancer_t bala;
 void BalancerConfigurePitch(Balancer_t *b);
 void BalancerReturnToMenu(Balancer_t *b);
-void LearnVelocityRequest(Balancer_t *b);
+void BalancerBeginLearnEdit(Balancer_t *b);
 bool BalancerCheckDriveSigns(const Balancer_t *b, TaskModus mode);
 
 
