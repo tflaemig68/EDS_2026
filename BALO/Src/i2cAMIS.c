@@ -829,6 +829,13 @@ const char *StepperTmcFault(Stepper_t *motor)
 // Erst nach erfolgreichem Ruecklesen darf der Motor die Startbewegung ausfuehren.
 bool StepperInit(Stepper_t* stepper, I2C_TypeDef* i2cBus, uint8_t i2cAddress, uint8_t iRun, uint8_t iHold, uint8_t vMin, uint8_t vMax, uint8_t stepMode, uint8_t rotationDirection, uint8_t acceleration, uint16_t securePosition)
 {
+    // Bisherige Aufrufer verwenden fuer beide ICs denselben Vmax-Index.
+    return StepperInitByIC(stepper, i2cBus, i2cAddress, iRun, iHold, vMin, vMax, vMax,
+                           stepMode, rotationDirection, acceleration, securePosition);
+}
+
+bool StepperInitByIC(Stepper_t* stepper, I2C_TypeDef* i2cBus, uint8_t i2cAddress, uint8_t iRun, uint8_t iHold, uint8_t vMin, uint8_t vMaxAmis, uint8_t vMaxTmc, uint8_t stepMode, uint8_t rotationDirection, uint8_t acceleration, uint16_t securePosition)
+{
 	stepper->i2cBus.i2c = i2cBus;
     stepper->i2cAddress.value = i2cAddress;
     if (!detectStepperIC(stepper)) return false;
@@ -837,7 +844,8 @@ bool StepperInit(Stepper_t* stepper, I2C_TypeDef* i2cBus, uint8_t i2cAddress, ui
     stepper->iHoldOn = iHold & 0x0FU;
     stepper->iHold.value = stepper->iHoldOn;
 	stepper->vMin.value = vMin;
-	stepper->vMax.value = vMax;
+	// V3.44: Vmax im Stillstand waehlen, damit auch die Ruecklesepruefung den IC-Sollwert nutzt.
+    stepper->vMax.value = (stepper->icType.value == STEPPER_IC_TMC222) ? vMaxTmc : vMaxAmis;
 	stepper->stepMode.value = stepMode;
 	stepper->rotationDirection.value = rotationDirection;
 	stepper->acceleration.value = acceleration;

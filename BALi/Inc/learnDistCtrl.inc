@@ -10,7 +10,12 @@ static const struct { ParamIdx id; float low, high, step; } axes[] = {
 };
 enum { AXES = sizeof axes / sizeof axes[0],
        // V3.43: Reale Messzeit bestimmt das Ende, Reserve fuer kurze Starttakte.
-       DIAG_COUNT = 1450, DIAG_MS = 10000, DIAG_TIMEOUT_MS = 10650 };
+       // V3.50: 2 Grad fuer 250 ms, danach weiterhin 1,5 s Ruhepruefung.
+       // 100 ms Taktreserve, volles Fahrprofil und mind. 200 ms Nachlauf.
+       DRIVE_START_LIMIT_MS = 5800,
+       CATCH_LIMIT_MS = 4200, CATCH_HOLD_MS = 250, CATCH_ANGLE_CDEG = 200,
+       DIAG_COUNT = 2160, STAND_MS = 15000, PROFILE_MS = LEARN_PROFILE_MS,
+       SETTLE_MS = 3500, DRIVE_MIN_MS = 3000 };
 typedef struct { float value[AXES]; } LearnParams;
 static struct {
     uint32_t started, previewMs, startSampleMs, displayMs;
@@ -42,8 +47,34 @@ static struct {
     uint32_t caughtSince, stableSince, quietMs, driveMs;
     bool quiet;
     bool windowChecked;
-    float path;
+    float path, origin;
+    // V3.55: Gemeinsamer Nullpunkt fuer Radweg, Kippanteil und Achse.
+    float initialPitch;
+    int initialSum, wheelSum;
+    // V3.54: Achsnull vor dem Impuls, Profilzeit erst nach Kippnachweis.
+    uint32_t tipMs;
+    uint32_t angleStopMs; // V3.58: Ausloesende MPU-Probe, auch ohne Motorbefehl.
+    float angleStopDeg;
+    float tipPitch, previousBias;
+    bool hadBias;
+    unsigned confirmations;
 } zero;
+
+// V3.52: Nach spaeter Freigabe weder die Rampe noch den Nachlauf kuerzen.
+static unsigned LearnDuration(const Balancer_t *b)
+{
+    if (!b->learnDrive) return STAND_MS;
+    return (zero.driveMs ? zero.driveMs : DRIVE_MIN_MS)+PROFILE_MS+SETTLE_MS;
+}
+
+// V3.53: Sollweg im Driftfenster. Vor Freigabe null, danach ab
+// Profilende konstant -25 mm, auch bei Fenstern ueber Phasengrenzen.
+static float LearnPathAt(uint32_t ms)
+{
+    float path=0;
+    if (zero.driveMs && ms>=zero.driveMs) LearnProfile(ms-zero.driveMs,&path);
+    return path;
+}
 
 static bool LearnValid(const LearnParams *p)
 {
@@ -72,6 +103,22 @@ static void LearnDisplay(const char *name, const char *text, int y)
     else tftFillScreen(tft_BLACK);
 }
 
+// V3.50: Nur die gepruefte Einbaurichtung gilt bis zum Reset.
+// Ein neuer Test widerruft die Freigabe sofort, auch bei B1-Abbruch.
+static bool initTestPassed, initTestOnly, learnMenuOpen;
+static int learnChoice;
+static bool learnReplay;
+static void LearnMenuOpen(void);
+
+// V3.52: Nur die Eingabe wieder oeffnen. Erst nach allen
+// Bestaetigungen startet LearnPrepare mit den normalen Vorpruefungen.
+static void LearnOpenEditor(Balancer_t *b)
+{
+    tftFillScreen(tft_BLACK);
+    tftSetColor(tft_GREEN,tft_BLACK);
+    tftPrint(b->learnDrive ? "Learn Fahrt -25mm" : "Learn Stand 15s",0,0,0);
+    BalancerBeginLearnEdit(b);
+}
 #include "learnExport.inc"
 
 // V3.23: Die Ruhephase der Rueckkehr liefert zugleich die Handreferenz.
@@ -103,22 +150,26 @@ static bool ZeroReference(const MPU6050_t *m)
     zero.sigma=sqrtf(fmaxf(0,sum2/n-rawMean*rawMean));
     zero.gyroSigma=sqrtf(fmaxf(0,rate2/n-zero.rate*zero.rate));
     bool stable=fabsf(zero.mean)<=5.0f && zero.sigma<=0.65f &&
-               zero.gyroSigma<=1.6f && fabsf(zero.rate)<=1.5f;
+               zero.gyroSigma<=0.25f && fabsf(zero.rate)<=1.5f;
     return stable;
 }
 
 // V3.36: Wie bisher erst 250 ms abfangen, dann gleitend 1.5 s
 // ueberwachen. V3.43: Zusaetzlich die Freigabe fuer das Fahrprofil pruefen.
-static const char *LearnWatch(const Balancer_t *b, uint32_t ms)
+static const char *LearnWatch(Balancer_t *b, uint32_t ms)
 {
     if (!zero.stableSince)
     {
-        if (fabsf(b->pIMU->pitch)>0.011345f) zero.caughtSince=0;
+        // V3.49: Nur das Abfangfenster erweitern. Ein Wert ausserhalb
+        // startet die Haltezeit neu. Das Fahrprofil bleibt separat gesperrt.
+        const float catchAngle = (b->learnDrive ? LEARN_DRIVE_LIMIT_DEG :
+                                  CATCH_ANGLE_CDEG*0.01f)*0.01745329252f;
+        if (fabsf(b->pIMU->pitch)>catchAngle) zero.caughtSince=0;
         else if (!zero.caughtSince) zero.caughtSince=ms;
-        if (ms<=3500u && zero.caughtSince && ms-zero.caughtSince>=250u) zero.stableSince=ms;
+        if (ms<=CATCH_LIMIT_MS && zero.caughtSince && ms-zero.caughtSince>=CATCH_HOLD_MS) zero.stableSince=ms;
         // V3.37: Mehr Zeit zum Abfangen. Winkel-, Weg- und Taktwachen
         // bleiben auch in dieser Phase aktiv.
-        else if (ms>=3500u) return "Nicht abgefangen";
+        else if (ms>=CATCH_LIMIT_MS) return "Nicht abgefangen";
         return NULL;
     }
     unsigned first=logCount-1;
@@ -128,15 +179,27 @@ static const char *LearnWatch(const Balancer_t *b, uint32_t ms)
     // letzte regulaere 49-ms-Takt kann vor dem vollen Fenster liegen.
     if (ms-zero.stableSince<1500u) return NULL;
     if (start->ms<zero.stableSince) start=&logRows[++first];
-    // Ruhig nur bei kleinem Mittelwert, kleiner Streuung beider
-    // Zeitraster und ohne Stellgrenze im letzten 1,5-s-Fenster.
-    bool quiet=fabsf(zero.path-start->path*0.01f)<=3.0f;
+    // V3.60: Eine ruhige statische Schraeglage vor der Fahrt zulassen.
+    // Die Freigabe bleibt enger als das Fahrfenster. Eine sinusfoermige
+    // Bewegung mit 5 Grad Spitze hat rund 3,54 Grad Standardabweichung.
+    bool preparing=b->learnDrive && !zero.tipMs;
+    const float meanLimit=preparing ? LEARN_DRIVE_READY_DEG : 0.25f;
+    const float peakLimit=preparing ? LEARN_DRIVE_LIMIT_DEG : 0.65f;
+    const float sigmaLimit=preparing ? LEARN_DRIVE_SIGMA_DEG : 0.20f;
+    const float swingLimit=b->learnDrive ? LEARN_DRIVE_SWING_DEG : 0.65f;
+    // V3.57: Den zuletzt gueltigen 49-ms-Weg zum Fensterbeginn suchen.
+    // So bleibt in jeder 7-ms-Zeile Platz fuer die echte Kv-Geschwindigkeit.
+    unsigned pairsAtStart=pairCount;
+    for (unsigned i=first+1;i<logCount;++i)
+        if (logRows[i].pair) --pairsAtStart;
+    float measured=zero.path-(pairsAtStart ? pairRows[pairsAtStart-1].path100*0.01f : 0);
+    bool quiet=fabsf(measured)<=3.0f;
     float sum[2]={0},sq[2]={0};
     unsigned n[2]={0};
     for (unsigned i=first;i<logCount;++i)
     {
         float x=logRows[i].pitch*0.001f;
-        if (logRows[i].limits || fabsf(x)>0.65f) quiet=false;
+        if (logRows[i].limits || fabsf(x)>peakLimit) quiet=false;
         for (unsigned k=0;k<2;++k)
         {
             if (k && !logRows[i].pair) continue;
@@ -148,24 +211,71 @@ static const char *LearnWatch(const Balancer_t *b, uint32_t ms)
         if (!n[k]) return "Takt fehlt";
         float avg=sum[k]/n[k];
         float variance=sq[k]/n[k]-avg*avg;
-        if (variance>0.65f*0.65f) return "Pendeln";
-        if (fabsf(avg)>0.25f || variance>0.20f*0.20f) quiet=false;
+        if (variance>swingLimit*swingLimit) return "Pendeln";
+        if (fabsf(avg)>meanLimit || variance>sigmaLimit*sigmaLimit) quiet=false;
     }
-    if (fabsf(zero.path-start->path*0.01f)>0.015f*(ms-start->ms)) return "Drift";
+    // V3.53: 25 mm/s sind geplant. Nur die Abweichung vom Sollweg
+    // im selben Zeitfenster pruefen. Im Stand bleibt die alte Grenze.
+    float expected=LearnPathAt(ms)-LearnPathAt(start->ms);
+    if (fabsf(measured-expected)>0.015f*(ms-start->ms)) {
+        // V3.54: Gleiche Abschaltschwelle. Fehlender Rueckweg bei
+        // ruhender Achse ist von falscher Richtung/Tempo zu trennen.
+        if (expected<0 && measured>expected && measured<=1.0f)
+            return "Kein Fortschritt";
+        return "Drift";
+    }
     // Ein fehlender neuer TOF-Wert ist kein Pendeln. Er sperrt aber
     // den Start des Profils, bis der Sensor wieder frisch gemessen hat.
     zero.quiet=quiet && b->followingObject;
     logRows[logCount-1].quiet=zero.quiet;
     if (zero.quiet && !zero.quietMs) zero.quietMs=ms;
     // Nur ein aktuelles ruhiges Fenster darf die Fahrt ausloesen.
-    // Mindestens 3 s Stand, danach 4 s Profil und mindestens 2 s Nachlauf.
-    if (b->learnDrive && !zero.driveMs && ms>=3000u)
+    // V3.50: Start zwischen 3 und 5,8 s nach Motorfreigabe.
+    if (b->learnDrive && !zero.tipMs && ms>=DRIVE_MIN_MS && logRows[logCount-1].pair)
     {
-        if (ms>4000u) return "Nicht stabil";
-        if (zero.quiet && !b->pTOF->TOF_measuringage && fabsf(zero.path)<8.0f && fabsf(b->motion.v)<10.0f)
-            zero.driveMs=ms;
+        if (ms>DRIVE_START_LIMIT_MS) return "Nicht stabil";
+        if (zero.quiet && !b->pTOF->TOF_measuringage && fabsf(zero.path)<8.0f)
+        {
+            // Die Handreferenz kann vor dem Balancieren abweichen. Zum
+            // Profilstart den horizontalen Abstand nochmals frisch pruefen.
+            LearnTofGeometry g=LearnTof(lroundf(b->pIMU->pitch*5729.578f),b->pTOF->distanceFromTOF);
+            if (g.horizontal>=75 && g.horizontal<=80 &&
+                fabsf(b->pIMU->pitch*57.29578f)<=LEARN_DRIVE_READY_DEG && fabsf(b->motion.v)<=2.0f) {
+                zero.tipMs=ms;
+                zero.tipPitch=b->pIMU->pitch*57.29578f;
+                b->learnTipStart=learn.started+ms;
+                // Frisches Radpaar aus UpdateDriveFeedback statt alternierender Einzelwerte.
+                b->learnTipBase[0]=b->prevPosL;
+                b->learnTipBase[1]=b->prevPosR;
+                b->learnTipActive=true;
+                zero.origin=zero.path;
+            }
+        }
     }
     zero.windowChecked=true;
+    return NULL;
+}
+
+// V3.54: Zwei aufeinanderfolgende MPU-Proben muessen die Bewegung
+// bestaetigen. Eine statische Schraeglage reicht nicht zur Freigabe.
+static const char *LearnConfirmTip(Balancer_t *b, uint32_t ms)
+{
+    if (!b->learnTipActive) return NULL;
+    float deg=b->pIMU->pitch*57.29578f;
+    if (ms-zero.tipMs>LEARN_TIP_TIMEOUT_MS) return "Neigung fehlt";
+    // V3.60: Winkelgrenze bereits vor dem Motorbefehl in LearnMotorTick.
+    // Auch beim erweiterten Startfenster echte Rueckwaertsneigung verlangen.
+    // V3.61: Statische Startneigung nicht als Impulswirkung anrechnen.
+    if (deg<=-0.30f && deg<=zero.tipPitch-LEARN_TIP_DROP_DEG && b->learnGyroD<=-0.50f)
+        ++zero.confirmations;
+    else zero.confirmations=0;
+    if (zero.confirmations>=2 && b->followingObject && !b->pTOF->TOF_measuringage &&
+        measurementMs-learn.startSampleMs<=60u) {
+        b->learnTipActive=false;
+        zero.driveMs=ms;
+        b->learnProfileStart=learn.started+ms;
+        b->learnProfileActive=true;
+    }
     return NULL;
 }
 
@@ -176,8 +286,37 @@ static bool LearnCheckDrivers(Balancer_t *b)
     return !learn.faultLeft && !learn.faultRight;
 }
 
+// V3.52: Auch nach erfolgreichem B1-Wiederholversand zurueckkehren.
+// Bei Sendefehler am Ergebnis bleiben. InitTest nie automatisch starten.
+static void LearnSendResult(Balancer_t *b)
+{
+    LearnExport(b);
+    (void)getRotaryPushButton();
+    learn.resultPending=logFailed;
+    if (logFailed) {
+        b->TaskMode=M_CheckI2cSlaves;
+        LearnDisplay("USB", "B1:USB Dreh:Menue   ", 112);
+        return;
+    }
+    learnReplay=true;
+    b->TaskMode=M_LearnDistCtrl;
+    if (initTestOnly) {
+        tftFillScreen(tft_BLACK);
+        LearnMenuOpen();
+    } else {
+        LearnOpenEditor(b);
+        tftPrintColor(logResult,0,112,tft_CYAN);
+    }
+}
+
 static void LearnFinish(Balancer_t *b, const char *message)
 {
+    // Die Anfahrwache kann vor LearnRecord stoppen. Den Winkel separat
+    // sichern, ohne einen nicht gesendeten Motorbefehl zu protokollieren.
+    if (learn.running && (!strcmp(message,"Kippwinkel") || !strcmp(message,"Fahrt Winkel"))) {
+        zero.angleStopMs=b->pIMU->sampleMs-learn.started;
+        zero.angleStopDeg=b->pIMU->pitch*57.29578f;
+    }
     // V3.21: Erst stoppen, dann auswerten. Kein Flash-Schreibzugriff.
     BalancerReturnToMenu(b);
     // V3.27: Nach Motorstopp den regulaeren Filterwert wiederherstellen.
@@ -188,7 +327,7 @@ static void LearnFinish(Balancer_t *b, const char *message)
     bool fault = learn.faultLeft || learn.faultRight;
     if (fault) message = "TMC222 pruefen";
     // Nach Motorstopp die Statusfarbe des Treibers gezielt ersetzen.
-    setLED((!strcmp(message,"Standtest beendet") || !strcmp(message,"Fahrtest beendet")) ? GREEN : RED);
+    setLED((!strcmp(message,"InitTest OK") || !strcmp(message,"Standtest beendet") || !strcmp(message,"Fahrtest beendet")) ? GREEN : RED);
     LearnDisplay("Ergebnis_Loeschen", NULL, 0);
     LearnDisplay("Ergebnis_Status", message, 0);
     // Diagnose erst nach Motorstopp. Radwerte stammen aus den Treiberzaehlern.
@@ -222,28 +361,36 @@ static void LearnFinish(Balancer_t *b, const char *message)
         LearnDisplay("Ergebnis_Y36", line, 36);
         snprintf(line, sizeof line, "Max P %ld x0.1 Grad", lroundf(learn.peakPitch * 572.958f));
         LearnDisplay("Ergebnis_Y48", line, 48);
-        snprintf(line, sizeof line, "Kp %ld Kd %ld", lroundf(b->learnPitch.kp), lroundf(b->learnPitch.kd));
+        snprintf(line, sizeof line, "P%ld D%ld FF%u%%", lroundf(b->learnPitch.kp), lroundf(b->learnPitch.kd), b->learnDrive ? b->learnPitch.feedPercent : 0u);
         LearnDisplay("Ergebnis_KP", line, 64);
+        snprintf(line,sizeof line,"Kv %u.%u Sperre %u%%",b->learnPitch.kv10/10,
+                 b->learnPitch.kv10%10,(unsigned)b->learnPitch.notchPercent);
+        LearnDisplay("Ergebnis_Filter",line,80);
     }
     // Nach Motorstopp das Ergebnis fuer die erneute Ausgabe aufbewahren.
-    LearnDisplay("Ergebnis_Bedienung", "Dreh:Menue B1:USB", 112);
+    LearnDisplay("Ergebnis_Bedienung", "USB sendet...", 112);
     snprintf(logResult, sizeof logResult, "%s", message);
-    LearnExport(b);
-    (void)getRotaryPushButton();
-    learn.resultPending = true;
+    LearnSendResult(b);
 }
 
 static void LearnPrepare(Balancer_t *b)
 {
-    b->learnVref=b->learnPrevRef=0;
+    learnReplay=false;
+    b->learnPathTrim=b->learnPitchTrim=b->learnPitchRef=0;
+    b->learnProfileActive=b->learnTipActive=false;
+    learnBiasRejects=0;
+    rejectedBias=rejectedSigma=0;
     memset(&learn, 0, sizeof learn);
     memset(&zero, 0, sizeof zero);
+    zero.hadBias=learnBiasValid;
+    zero.previousBias=learnBiasRef;
     // Nur Indizes zuruecksetzen, keine grossen Puffer im 7-ms-Takt loeschen.
     startCount = logCount = logTrials = mpuCount = mpuMaxDt = 0;
     memset(stageStart, 0, sizeof stageStart);
     memset(stageBias, 0, sizeof stageBias);
     memset(stageOrigin, 0, sizeof stageOrigin);
     logOverflow = false;
+    pairCount = 0;
     // Bereits vor dem Start den MPU-Filter einschwingen lassen. Die
     // Motoren bleiben bis zum Ende der Abstandsvorschau aus.
     BalancerConfigurePitch(b);
@@ -255,13 +402,21 @@ static void LearnPrepare(Balancer_t *b)
     // Alle Anweisungen vor der ersten MPU-Probe zeichnen. Zwischen
     // Neigen und Rueckkehr bleibt die Zeitbasis ohne blinde Pause erhalten.
     setLED(BLACK);
-    LearnDisplay("Sichern", b->learnDrive ? "Fahrt +/-5 sichern!" : "Fahrzeug sichern!", 16);
     LearnDisplay("Ruhe", "Blau: +/-5 Grad", 32);
-    LearnDisplay("Neigen", "Gelb: ca 12 Grad vor", 48);
-    LearnDisplay("Rueckkehr", "Cyan: zur Mitte", 64);
-    LearnDisplay("Ziel", "X90..100mm Auto 2s", 80);
+    if (initTestOnly)
+    {
+        LearnDisplay("Sichern", "InitTest Motoren aus", 16);
+        LearnDisplay("Neigen", "Gelb: ca 12 Grad vor", 48);
+        LearnDisplay("Rueckkehr", "Cyan: zur Mitte", 64);
+    }
+    else
+    {
+        LearnDisplay("Sichern", b->learnDrive ? "Fahrt -25mm sichern!" : "Fahrzeug sichern!", 16);
+        LearnDisplay("Ruhe", "Ruhig halten", 48);
+        LearnDisplay("Ziel", b->learnDrive ? "X75..80mm Auto 2s" : "X90..100mm Auto 2s", 80);
+        (void)TOF_read_distance_task(b->pTOF);
+    }
     LearnDisplay("Abbruch", "B1: Abbruch", 96);
-    (void)TOF_read_distance_task(b->pTOF);
     (void)getRotaryPushButton();
     // Keine verstrichene TFT-Zeit in die erste Probe uebernehmen.
     learn.gyroMs = learn.stageMs = measurementMs;
@@ -303,10 +458,25 @@ static const char *LearnGyroCheck(MPU6050_t *imu)
     if (imu->accel_raw[0] >= 0) return "MPU Lage falsch";
     if (!learn.gyroStage)
     {
+        if (now-learn.stageMs>10000u) return "Gyro nicht ruhig";
         if (!CalibrateGyro(imu, angle, now)) return NULL;
         learn.baseAngle = stageOrigin[1] = gyroWindow.angle;
         learn.gyroBias = stageBias[1] = imu->gyroOffset;
         learn.gyroSigma = gyroWindow.sigma;
+        // V3.50: Frischer Offset und Handreferenz vor jeder Messung.
+        // Bei unruhigem Ende das gesamte Ruhefenster neu beginnen.
+        if (!initTestOnly)
+        {
+            if (!initTestPassed) return "InitTest fehlt";
+            if (!ZeroReference(imu)) { gyroWindow=(GyroWindow){0}; return NULL; }
+            // Erst nach vollstaendig validiertem Ruhefenster uebernehmen.
+            learnBiasRef=learn.gyroBias;
+            stageBias[2]=learn.gyroBias;
+            learn.gyroStage=3;
+            learn.stageMs=now;
+            setLED(GREEN);
+            return NULL;
+        }
         stageStart[1] = mpuCount;
         learn.stageMs = now;
         learn.gyroStage = 1;
@@ -378,6 +548,77 @@ static const char *LearnGyroCheck(MPU6050_t *imu)
     return NULL;
 }
 
+// V3.50: Eigener Testlauf ohne Weg zur Motorfreigabe. Die dynamische
+// Pruefung von Vorzeichen, Skalierung und Korrelation braucht Bewegung.
+static void InitTest(Balancer_t *b)
+{
+    MPU6050_t *imu=b->pIMU;
+    const char *reason=NULL;
+    if (mpuGetPitch(imu)!=I2C_OK) reason="MPU I2C-Fehler";
+    else if (!isfinite(imu->gyro[2]) || !isfinite(imu->pitch)) reason="MPU ungueltig";
+    else reason=LearnGyroCheck(imu);
+    if (reason) LearnFinish(b,reason);
+    else if (learn.gyroStage==3 && learn.compared)
+    {
+        learnBiasRef=learn.gyroBias;
+        learnBiasValid=true;
+        initTestPassed=true;
+        LearnFinish(b,"InitTest OK");
+    }
+}
+
+static void LearnMenuOpen(void)
+{
+    learnMenuOpen=true;
+    learnChoice=-1;
+    setRotaryPosition(0);
+    setLED(BLUE);
+    tftSetColor(MENU_TEXT_COLOR,tft_BLACK);
+    tftPrint(initTestPassed ? "InitTest OK" : "InitTest",16,20,0);
+    tftPrint("Stand 15s",16,38,0);
+    tftPrint("Fahrt -25mm",16,56,0);
+    if (learnReplay) tftPrint("USB erneut",16,74,0);
+    tftPrint("Zurueck",16,learnReplay ? 92 : 74,0);
+    if (!initTestPassed) tftPrint("Erst InitTest",0,108,0);
+    (void)getRotaryPushButton();
+}
+
+static void LearnMenuTick(Balancer_t *b)
+{
+    int count=learnReplay ? 5 : 4;
+    int choice=(getRotaryPosition()%count+count)%count;
+    if (learnChoice!=choice)
+    {
+        if (learnChoice>=0) tftPrint(" ",0,20+18*learnChoice,0);
+        tftPrint(">",0,20+18*choice,0);
+        learnChoice=choice;
+    }
+    if (!getRotaryPushButton()) return;
+    if ((choice==1 || choice==2) && !initTestPassed) return;
+    learnMenuOpen=false;
+    setRotaryPosition(0);
+    if (choice==count-1) { BalancerReturnToMenu(b); return; }
+    // Vor neuer Auswahl sind Profil und bestaetigter Parametersatz
+    // noch unveraendert. Ein verworfener Entwurf beeinflusst USB nicht.
+    if (choice==3) {
+        tftFillScreen(tft_BLACK);
+        LearnDisplay("USB","USB sendet...",0);
+        LearnSendResult(b);
+        return;
+    }
+    learnReplay=false;
+    initTestOnly=choice==0;
+    b->learnDrive=choice==2;
+    if (initTestOnly)
+    {
+        tftFillScreen(tft_BLACK);
+        tftSetColor(tft_GREEN,tft_BLACK);
+        initTestPassed=false;
+        LearnPrepare(b);
+    }
+    else LearnOpenEditor(b);
+}
+
 // V3.19: Die Lage pruefen wir weiter in jedem MPU-Takt. Auch ein
 // kurzer Ausschlag zwischen zwei TOF-Proben unterbricht die Freigabe.
 static enum StartStatus StartReason(Balancer_t *b, unsigned raw, float x)
@@ -386,9 +627,9 @@ static enum StartStatus StartReason(Balancer_t *b, unsigned raw, float x)
     if (b->pTOF->TOF_measuringage) return START_MISSING;
     if (!raw || raw >= TOF_VL53L0X_OUT_OF_RANGE) return START_INVALID;
     if (x < 0) return START_FLOOR;
-    // Start nahe 95 mm mit Platz fuer den Vor- und Rueckweg.
-    if (x < 90) return START_NEAR;
-    if (x > 100) return START_FAR;
+    // V3.52: Platz fuer 25 mm Rueckweg unter der 120-mm-Rohgrenze.
+    if (x < (b->learnDrive ? 75 : 90)) return START_NEAR;
+    if (x > (b->learnDrive ? 80 : 100)) return START_FAR;
     // Das horizontale Fenster erweitert nie die Abschaltgrenzen der Fahrt.
     if (raw < LEARN_NEAR_MM - 5 || raw > FOLLOW_MAX_MM ||
         raw <= b->ParamValue[a_distBlind]) return START_LIMIT;
@@ -509,9 +750,9 @@ static bool LearnReady(Balancer_t *b)
     r->stable = learn.stable;
     learn.missing = r->status == START_MISSING ? learn.missing + 1 : 0;
     // V3.23: Kleine TOF-Schwankungen beim Halten nur als Warteprobe
-    // behandeln. stable bleibt null, Freigabe weiterhin nur bei 90..100 mm.
+    // behandeln. Freigabe weiterhin nur innerhalb des jeweiligen Fensters.
     bool edge = (r->status == START_NEAR || r->status == START_FAR) &&
-                g.horizontal >= 87 && g.horizontal <= 103 &&
+                g.horizontal >= (b->learnDrive ? 72 : 87) && g.horizontal <= (b->learnDrive ? 83 : 103) &&
                 raw > b->ParamValue[a_distBlind] && raw <= FOLLOW_MAX_MM;
     if (learn.preview && !edge && r->status != START_OK &&
         !(r->status == START_MISSING && learn.missing == 1))
@@ -557,14 +798,26 @@ static bool LearnReady(Balancer_t *b)
     return false;
 }
 
-// V3.43: Zuerst vom Objekt weg, dann zurueck. Pro Richtung
-// 500 ms Rampe, 1000 ms konstant, 500 ms abbremsen = 7,5 mm Sollweg.
-static float LearnProfile(uint32_t elapsed)
+// V3.57: Die 49-ms-Kaskade nutzt denselben 7-ms-Schaetzwert wie Kv.
+// Keine weitere 150-ms-Glaettung hinter dem gleitenden Mittelwert.
+static void LearnCascade(Balancer_t *b, uint32_t ms)
 {
-    if (elapsed>=4000u) return 0;
-    uint32_t t=elapsed%2000u;
-    float gain=t<500u ? t/500.0f : t>1500u ? (2000u-t)/500.0f : 1.0f;
-    return (elapsed<2000u ? -5.0f : 5.0f)*gain;
+    if (!zero.tipMs) return;
+    LearnPair *row=&pairRows[pairCount-1];
+    row->relative100=lroundf(100*(zero.path-zero.origin));
+    if (!zero.driveMs) return;
+    float target;
+    float profile=LearnProfile(ms-zero.driveMs,&target);
+    float actual=zero.path-zero.origin;
+    float command=LearnSpeedTarget(profile,target-actual);
+    float error=command-b->learnAxleV;
+    // Erst der naechste innere Takt verwendet diese Neigung.
+    // V3.59: Nur Korrekturen halten. Profil und Neigungsvorsteuerung
+    // werden im 7-ms-Takt ohne 49-ms-Treppen aktualisiert.
+    b->learnPathTrim=LEARN_PATH_K*(target-actual);
+    b->learnPitchTrim=LearnPitchTarget(error);
+    row->command100=lroundf(100*command);
+    row->error100=lroundf(100*error);
 }
 
 static void LearnTick(Balancer_t *b)
@@ -597,21 +850,20 @@ static void LearnTick(Balancer_t *b)
     }
     // V3.43: Ohne fristgerechte Ruhefreigabe keine Fahrt, auch wenn
     // die spaete Abfangphase noch kein volles 1,5-s-Fenster liefert.
-    if (b->learnDrive && !zero.driveMs && measurementMs-learn.started>4000u)
+    if (b->learnDrive && !zero.tipMs && measurementMs-learn.started>DRIVE_START_LIMIT_MS)
     {
         LearnFinish(b,"Nicht stabil");
         return;
     }
     // V3.36: Beschleunigungsregler alle 7 ms. Kein automatischer Wiederanlauf.
     // Unabhaengige Zeitgrenze auch bei ausgebliebenen Messungen.
-    if (measurementMs-learn.started>=DIAG_TIMEOUT_MS)
+    if (measurementMs-learn.started>=LearnDuration(b)+650u)
     {
         LearnFinish(b,"Zeitgrenze");
         return;
     }
     uint32_t tickMs=measurementMs;
     bool first=!logCount;
-    b->learnVref=zero.driveMs ? LearnProfile(tickMs-learn.started-zero.driveMs) : 0;
     bala.updatePitch(b);
     // Genau ein Initialreset je Seite erlaubt. Auch ein zweiter
     // Reset im ersten Takt darf keinen scheinbaren Radweg erzeugen.
@@ -655,7 +907,7 @@ static void LearnTick(Balancer_t *b)
         // Wie bisher eine einzelne Luecke vor der ersten Erfassung dulden.
         bool waiting = !b->followingObject && b->pTOF->TOF_measuringage == 1 &&
                        b->pTOF->distanceFromTOF != TOF_VL53L0X_OUT_OF_RANGE;
-        if (!waiting && (!b->followingObject || !isfinite(b->veloMeas)))
+        if (!waiting && (!b->followingObject || !isfinite(b->veloMeas) || !isfinite(b->axleSpeed)))
         {
             unsigned raw = b->pTOF->distanceFromTOF;
             char reason[21];
@@ -677,11 +929,28 @@ static void LearnTick(Balancer_t *b)
             learn.pathRight += dt * fabsf(b->veloR);
         }
     }
-    // V3.36: Die 49-ms-Radpaare dienen nur der Diagnose und Wegwache.
-    if (outer && b->followingObject)
-        zero.path+=b->axleSpeed*b->wheelDtMs*0.001f;
+    // V3.55: Nur das synchron gelesene Radpaar verwenden. Beide ICs
+    // messen relativ zum Rahmen, der Kippweg hat dasselbe Vorzeichen
+    // wie in UpdateDriveFeedback. Keine Differentiation einzelner Schritte.
+    if (outer && b->followingObject) {
+        int sum=b->prevPosL+b->prevPosR;
+        if (!pairCount) {
+            zero.initialSum=sum;
+            zero.initialPitch=b->pIMU->pitch;
+        }
+        zero.wheelSum=sum-zero.initialSum;
+        float wheel=0.5f*STEP_MM*zero.wheelSum;
+        float tilt=WHEEL_RADIUS_MM*(b->pIMU->pitch-zero.initialPitch);
+        zero.path=wheel+tilt;
+    }
     LearnRecord(b,outer && b->followingObject);
     if (logOverflow) { LearnFinish(b,"Puffer voll"); return; }
+    // V3.54: Letztes gueltiges Radpaar auch bei sofortigem Stopp sichern.
+    uint32_t ms=logRows[logCount-1].ms;
+    if (outer && b->followingObject && b->learnDrive)
+        LearnCascade(b,ms);
+    const char *tipFault=LearnConfirmTip(b,ms);
+    if (tipFault) { LearnFinish(b,tipFault); return; }
     // Auch beim Ausbleiben des 49-ms-Tasks keinen Blindflug zulassen.
     if (tickMs-learn.startSampleMs>150u) { LearnFinish(b,"TOF-Takt fehlt"); return; }
     if (outer) learn.startSampleMs=tickMs;
@@ -694,11 +963,13 @@ static void LearnTick(Balancer_t *b)
         LearnFinish(b,side ? "Vorlauf rechts" : "Vorlauf links");
         return;
     }
-    bool complete=logRows[logCount-1].ms>=DIAG_MS;
+    bool complete=logRows[logCount-1].ms>=LearnDuration(b);
     if (outer || complete)
     {
         const char *reason=LearnWatch(b,logRows[logCount-1].ms);
-        if (fabsf(zero.path)>20 || b->wheelDtMs>150) reason="Weg oder Takt";
+        if (fabsf(zero.path)>LEARN_PATH_LIMIT(b) || b->wheelDtMs>150) reason="Weg oder Takt";
+        // Im Starttakt lag das Radpaar bereits vor der Freigabe vor.
+        if (zero.tipMs && ms==zero.tipMs) pairRows[pairCount-1].relative100=0;
         if (reason) { LearnFinish(b,reason); return; }
     }
     if (complete)

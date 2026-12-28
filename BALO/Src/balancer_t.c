@@ -199,13 +199,14 @@ static const float defaultParam[PARAM_COUNT] = {
 		DRIVE_SPEED_MM_S, // a_vMax [mm/s]
 		4000.0f,    // a_pitchAccel [mm/s^2 pro rad]
 		0.15f,      // a_pClamp variable pitch clamp [rad]
+        [a_learnHyst]=2, // V3.55: Einzelnen Gegenschritt halten, ab zwei umkehren.
 };
 
 static const char ParamTitle[PARAM_COUNT][5] = {
 	"MODE", "Cour", "poTo", "phiZ", "GyAc", "HwLP", "LP  ",
 	"piKP", "piKI", "piKD", "raRo", "maRo", "raTr",
 	"dKP ", "dKI ", "dKD ", "dSP ", "dLPF", "dBli",
-	"vKP ", "vKI ", "vKD ", "vMax",  "pAcc", "pClp"
+	"vKP ", "vKI ", "vKD ", "vMax",  "pAcc", "pClp", "Hyst"
 };					//!< labels for parameter names on the TFT.
 
 /**
@@ -227,7 +228,7 @@ static const float ParamScale[PARAM_COUNT] = {
     0.1,   // a_distBlind 	inc 10mm
     /* Velocity loop */
     10000, 100000, 10000, 0.5,
-    0.01f, 1000  // pAcc: 100 mm/s^2 pro rad je Rastung
+    0.01f, 1000, 1  // pAcc: 100 mm/s^2 pro rad je Rastung
 };
 
 /* ============================================================================
@@ -241,11 +242,12 @@ static const float ParamScale[PARAM_COUNT] = {
 
 // IHold ist ein 4-Bit-Code. Beim TMC222 wuerde 0x0F den maximalen
 // Haltestrom (800 mA) einstellen. Diesen Code nur beim AMIS verwenden.
-static bool updateMotorHold(Stepper_t *motor, bool enabled)
+static bool updateMotorHold(Stepper_t *motor, bool enabled, bool *changed)
 {
     if (!motor || !motor->i2cAddress.value) return false;
 
     // Der aktuelle Registerwert kann noch den typabhaengigen Abschaltcode enthalten.
+    // V3.50: Auch beim Lernen den normalen Haltestrom aus StepperInit verwenden.
     uint8_t hold = motor->iHoldOn;
     if (!enabled)
     {
@@ -257,18 +259,23 @@ static bool updateMotorHold(Stepper_t *motor, bool enabled)
 
     // Pro Motor vergleichen: Nach StepperInit kann schon der erste
     // Ausschaltaufruf einen anderen Haltestrom vorfinden.
-    if (motor->iHold.value == hold) return false;
+    if (motor->iHold.value == hold) return true;
     stepper.iHold.set(motor, hold);
-    return motor->iHold.value == hold;
+    // setIHold setzt bei fehlender I2C-Bestaetigung den alten Wert zurueck.
+    if (motor->iHold.value != hold) return false;
+    *changed = true;
+    return true;
 }
 
-static void StepperIHold(Balancer_t *b, bool OnSwitch)
+static bool StepperIHold(Balancer_t *b, bool OnSwitch)
 {
     // Beide Seiten immer pruefen, auch bei gemischter Bestueckung.
-    bool leftChanged = updateMotorHold(b->pStepL, OnSwitch);
-    bool rightChanged = updateMotorHold(b->pStepR, OnSwitch);
-    if (!IsDistanceMode(b->TaskMode) && (leftChanged || rightChanged))
+    bool changed = false;
+    bool leftOK = updateMotorHold(b->pStepL, OnSwitch, &changed);
+    bool rightOK = updateMotorHold(b->pStepR, OnSwitch, &changed);
+    if (!IsDistanceMode(b->TaskMode) && changed)
         setLED(OnSwitch ? YELLOW : RED);
+    return leftOK && rightOK;
 }
 
 /**
@@ -294,7 +301,9 @@ static void StepperIHold(Balancer_t *b, bool OnSwitch)
 static void BalancerInit(Balancer_t *b) {
     // V3.40: Nur beim Einschalten initialisieren, beim Menuewechsel behalten.
     b->learnDrive=false;
-    b->learnPitch=(LearnPitchParams){LEARN_KP_DEFAULT, LEARN_KD_DEFAULT, 0.70f};
+    // V3.56: Referenzlauf mit Kv=1/s und inaktiver Bandsperre. H=2 in defaultParam.
+    b->learnPitch=(LearnPitchParams){.kp=LEARN_KP_DEFAULT,.kd=LEARN_KD_DEFAULT,
+        .alpha=0.70f,.feedPercent=LEARN_FF_DEFAULT,.kv10=10,.notchPercent=0};
     b->learnEditing=false;
 	/* Copy default params */
 	for (int i = 0; i < PARAM_COUNT; i++) {
@@ -707,20 +716,36 @@ static float LearnFilterD(const LearnPitchParams *params, float previous, float 
     return previous + params->alpha * (rate - previous);
 }
 
+// V3.56: Bandsperre zweiter Ordnung als trapezintegriertes Zustandsfilter.
+// g=tan(pi*f0*dt), k=1/Q. Bei 7 ms kein trigonometrischer Aufruf.
+// Auch bei 0 % den Sperrausgang fuer den Vergleich mitprotokollieren.
+// Nur das Mischsignal geht an LearnAdvance. Die Kippfreigabe verwendet
+// weiterhin learnGyroD, die Pitchintegration weiterhin die MPU-Rohdrehrate.
+static void LearnNotchD(Balancer_t *b, uint32_t dtMs)
+{
+    const float k=1.0f/3.0f;
+    float g=dtMs==7u ? 0.05172525558f : tanf(0.007382742736f*dtMs);
+    float x=b->learnGyroD;
+    float high=(x-(g+k)*b->notchBand-b->notchLow)/(1.0f+g*(g+k));
+    float band=b->notchBand+g*high;
+    b->notchBand=band+g*high;
+    b->notchLow+=2.0f*g*band;
+    b->learnNotch=x-k*band;
+    b->learnEffectiveD=x+(b->learnNotch-x)*(0.01f*b->learnPitch.notchPercent);
+}
+
 // V3.36: Eigener innerer Kreis, positive Neigung -> Achse in Fallrichtung.
 // Die Geschwindigkeit bleibt bei a=0 erhalten. Der Sollweg beider Raeder
 // wird ab dem gemeinsamen IC-Reset kontinuierlich und ohne Rundung gefuehrt.
-static int16_t LearnAdvance(const LearnPitchParams *params, LearnMotion *m, float pitch, float gyroDps,
-                            float dt, int16_t actual, float feedAccel)
+// V3.59: Beide Betriebsarten nutzen dieselben Stellgrenzen und die
+// tatsaechlich erreichte Geschwindigkeit als naechsten Integratorzustand.
+static int16_t LearnIntegrate(LearnMotion *m,float dt,int16_t actual,float sum,float feed)
 {
-    m->p=params->kp*pitch;
-    m->d=params->kd*gyroDps*0.01745329252f;
-    // V3.43: Rampenbeschleunigung als Vorsteuerung vor allen Grenzen.
-    // Der Pitch-PD bleibt aktiv, keine zweite Integration des Fahrweges.
-    float request=m->p+m->d+feedAccel;
-    m->a=LimitDrive(request,LEARN_A_MAX);
-    m->limits=m->a!=request ? 1u : 0u;
-    float old=m->v, next=old+m->a*dt;
+    float old=m->v;
+    float dv=LimitDrive(sum-old,LEARN_A_MAX*dt);
+    m->a=dv/dt;
+    m->limits=dv!=sum-old ? 1u : 0u;
+    float next=m->limits ? old+dv : sum;
     m->v=LimitDrive(next,LEARN_V_MAX);
     if (m->v!=next) m->limits|=2u;
     // V3.37: Vorlauf aus der ungerundeten Trapezintegration abschaetzen.
@@ -739,6 +764,9 @@ static int16_t LearnAdvance(const LearnPitchParams *params, LearnMotion *m, floa
             m->v=old+LimitDrive(candidate-brake-old,LEARN_A_MAX*dt);
         }
     }
+    // Begrenzte Geschwindigkeit zurueckfuehren. Kein Aufstauen
+    // eines unzulaessigen Balanceanteils bei begrenztem Vorlauf.
+    m->balance=m->v-feed;
     m->correction=m->v-candidate;
     m->dv=m->v-old;
     // Positionsintegrator rueckfuehren, kein aufgestauter Weg bei Blockade.
@@ -747,7 +775,149 @@ static int16_t LearnAdvance(const LearnPitchParams *params, LearnMotion *m, floa
     return (int16_t)lroundf(m->pos);
 }
 
-// Die Initialnull und die Wegwache (+/-20 mm) halten beide Zaehler
+static int16_t LearnAdvance(const LearnPitchParams *params, LearnMotion *m, float pitch, float gyroDps,
+                            float dt, int16_t actual, float feed, float axleV)
+{
+    m->p=params->kp*pitch;
+    m->d=params->kd*gyroDps*0.01745329252f;
+    // V3.53: Nur den PD-Anteil integrieren. Die Profilgeschwindigkeit
+    // direkt addieren, dann die gemeinsame Beschleunigung begrenzen.
+    // V3.55: Negative Rueckfuehrung der geschaetzten Achsgeschwindigkeit
+    // vor den gemeinsamen Stellgrenzen. Kv=0 ergibt die bisherige Regelung.
+    float balance=m->balance+(m->p+m->d-0.1f*params->kv10*axleV)*dt;
+    float sum=balance+feed;
+    return LearnIntegrate(m,dt,actual,sum,feed);
+}
+
+// V3.59: Nach der Kippfreigabe ersetzt der Radregler den alten
+// Balanceintegrator. P und D ergeben zusammen eine begrenzte Zusatz-
+// geschwindigkeit. Keine aufaddierte Gegenfahrt bei konstantem Pitch.
+// FF skaliert nur die Profilableitung, der Sollweg bleibt immer -25 mm.
+static int16_t LearnWheelLoop(const LearnPitchParams *params, LearnMotion *m,
+    float pitchError,float gyroDps,float dt,int16_t actual,float base,float wheel,float acceleration)
+{
+    m->p=params->kp*pitchError;
+    m->d=params->kd*gyroDps*0.01745329252f;
+    m->pitchV=LimitDrive((m->p+m->d)/LEARN_INNER_K,LEARN_PD_V_MAX);
+    m->wheelRef=base+m->pitchV;
+    m->speedA=LEARN_INNER_K*(m->wheelRef-wheel);
+    m->feedA=acceleration*params->feedPercent*0.01f;
+    return LearnIntegrate(m,dt,actual,m->v+(m->speedA+m->feedA)*dt,0);
+}
+
+// V3.62: Derselbe Dreiecksverlauf fuer Motor, Vorabtest und Export.
+// Eine bestaetigte Neigung kann den Impuls vorzeitig beenden.
+float LearnTipSpeed(uint32_t elapsed)
+{
+    if (elapsed>=LEARN_TIP_DURATION_MS) return 0;
+    uint32_t ramp=elapsed<LEARN_TIP_ACCEL_MS ? elapsed : LEARN_TIP_DURATION_MS-elapsed;
+    return LEARN_TIP_VMAX_MM_S*((float)ramp/LEARN_TIP_ACCEL_MS);
+}
+
+// Positiver Istpitch bedeutet Vorwaertskippen. Bei +0,5 Grad noch
+// 100 %, bei +1,5 Grad keine Rueckwaertsvorgabe mehr.
+static float LearnDriveShare(float pitch)
+{
+    return fminf(1.0f,fmaxf(0.0f,1.5f-pitch*57.29578f));
+}
+
+// V3.53: Gemeinsame Zeitbasis fuer Motor, Kaskade, Driftwache und
+// Export. 0,5 s je Abschnitt ergeben -6,25 -12,5 -6,25 = -25 mm.
+float LearnProfile(uint32_t elapsed, float *path)
+{
+    float t=elapsed*0.001f;
+    if (elapsed<500u) { *path=-25*t*t; return -50*t; }
+    if (elapsed<1000u) { *path=6.25f-25*t; return -LEARN_PROFILE_SPEED; }
+    if (elapsed<LEARN_PROFILE_MS) {
+        float remaining=1.5f-t;
+        *path=-25+25*remaining*remaining;
+        return -50*remaining;
+    }
+    *path=-25;
+    return 0;
+}
+
+float LearnSpeedTarget(float vProfile, float pathError)
+{
+    return LimitDrive(vProfile+LEARN_PATH_K*pathError,LEARN_PROFILE_SPEED);
+}
+
+float LearnPitchTarget(float speedError)
+{
+    // Rueckwaerts -> negative Sollneigung. Die Raeder muessen anfangs
+    // kurz vorlaufen, um das Chassis nach hinten kippen zu lassen.
+    return LimitDrive(LEARN_SPEED_K*speedError,LEARN_PITCH_DEG)*0.01745329252f;
+}
+
+// V3.57: Ein Fahrzeug, ein Ring fuer den Lernlauf. Die 49-ms-Radpaare
+// bleiben unabhaengig fuer Wegwache und Diagnose. Keine neuen Buszugriffe.
+enum { SPEED_FAST=6, SPEED_SLOW=28, SPEED_RING=SPEED_SLOW+1 };
+typedef struct {
+    uint32_t ms;
+    float x, wheel;
+} AxlePoint;
+static struct {
+    AxlePoint history[SPEED_RING];
+    unsigned next, count, samples;
+    uint32_t olderMs, lastMs;
+    int16_t olderPos, lastPos;
+    float lastPitch;
+    bool lastRight;
+} speedFilter;
+
+// Zeitgewichteter gleitender Mittelwert der Teilgeschwindigkeiten:
+// Summe(v_i * dt_i) / Summe(dt_i) = Gesamtweg / reale Fensterdauer.
+static float LearnWindowSpeed(AxlePoint now, unsigned length)
+{
+    if (length>speedFilter.count) length=speedFilter.count;
+    unsigned slot=(speedFilter.next+SPEED_RING-length)%SPEED_RING;
+    AxlePoint old=speedFilter.history[slot];
+    return 1000.0f*(now.x-old.x)/(now.ms-old.ms);
+}
+
+static float LearnAxleSpeed(bool right, int16_t pos, float pitch, uint32_t ms, float *wheelV)
+{
+    float v=0;
+    *wheelV=0;
+    if (speedFilter.samples && (right==speedFilter.lastRight ||
+        ms==speedFilter.lastMs || ms-speedFilter.lastMs>21u))
+        speedFilter.samples=speedFilter.count=speedFilter.next=0;
+    if (speedFilter.samples>=2) {
+        // L-R-L bzw. R-L-R: das doppelt gemessene Rad auf den mittleren
+        // Zeitstempel interpolieren. Pitch und Gegenrad sind dort gemessen.
+        float fraction=(float)(speedFilter.lastMs-speedFilter.olderMs)/(ms-speedFilter.olderMs);
+        float interpolated=speedFilter.olderPos+fraction*(pos-speedFilter.olderPos);
+        float wheel=0.5f*STEP_MM*(interpolated+speedFilter.lastPos);
+        AxlePoint point={speedFilter.lastMs,wheel+WHEEL_RADIUS_MM*speedFilter.lastPitch,wheel};
+        if (speedFilter.count) {
+            // V3.59: Nur die IC-Zaehler in den inneren Kreis geben.
+            // Das adaptive Achssignal bleibt fuer Stand und aeusseren Kreis.
+            unsigned n=speedFilter.count<SPEED_FAST ? speedFilter.count : SPEED_FAST;
+            AxlePoint past=speedFilter.history[(speedFilter.next+SPEED_RING-n)%SPEED_RING];
+            *wheelV=LimitDrive(1000*(wheel-past.wheel)/(point.ms-past.ms),LEARN_V_MAX);
+            float fast=LearnWindowSpeed(point,SPEED_FAST);
+            float slow=LearnWindowSpeed(point,SPEED_SLOW);
+            // 196 ms bei Kriechfahrt, 42 ms bei schneller Bewegung.
+            // Auch beim Bremsen alte Geschwindigkeit rechtzeitig ausblenden.
+            float activity=fmaxf(fabsf(fast),fabsf(fast-slow));
+            float weight=fminf(1.0f,fmaxf(0,(activity-3.0f)*0.25f));
+            v=LimitDrive(slow+weight*(fast-slow),LEARN_V_MAX);
+        }
+        speedFilter.history[speedFilter.next]=point;
+        speedFilter.next=(speedFilter.next+1)%SPEED_RING;
+        if (speedFilter.count<SPEED_SLOW) ++speedFilter.count;
+    }
+    speedFilter.olderMs=speedFilter.lastMs;
+    speedFilter.olderPos=speedFilter.lastPos;
+    speedFilter.lastMs=ms;
+    speedFilter.lastPos=pos;
+    speedFilter.lastPitch=pitch;
+    speedFilter.lastRight=right;
+    if (speedFilter.samples<2) ++speedFilter.samples;
+    return v;
+}
+
+// Die Initialnull und die Wegwache (Stand 20, Fahrt 35 mm) halten beide Zaehler
 // weit vom 16-Bit-Ueberlauf. Keine zusaetzliche Rotation im Standtest.
 static void LearnMotorTick(Balancer_t *b, float pitch)
 {
@@ -761,18 +931,71 @@ static void LearnMotorTick(Balancer_t *b, float pitch)
         b->motion.fault="MPU-Takt oder Gyro"; // LearnTick stoppt im selben Durchlauf.
         return;
     }
+    // V3.60: Vom Kippimpuls bis zum Ende des Nachlaufs bei jedem
+    // MPU-Takt vor dem Motorbefehl pruefen, auch ausserhalb der Rampe.
+    if (b->learnDrive && (b->learnTipActive || b->learnProfileActive) &&
+        fabsf(pitch)>LEARN_DRIVE_LIMIT_DEG*0.017453293f) {
+        b->motion.fault=b->learnTipActive ? "Kippwinkel" : "Fahrt Winkel";
+        return;
+    }
+    LearnNotchD(b,ms);
+    if (!isfinite(b->learnEffectiveD)) { b->motion.fault="D-Filter"; return; }
     if (!ReadBalancePosition(b,motor,actual)) return;
-    if (fabsf(*actual*STEP_MM)>20.0f) { b->motion.fault="Istweg >20 mm"; return; }
+    if (fabsf(*actual*STEP_MM)>LEARN_PATH_LIMIT(b)) { b->motion.fault="Istweg Grenze"; return; }
+    // V3.57: Unbegrenzten Istpitch vor Anlauframpe und Sollwertabzug verwenden.
+    b->learnAxleV=LearnAxleSpeed(right,*actual,pitch,b->pIMU->sampleMs,&b->learnWheelV);
     // Anlauframpe nur fuer P, D und Sturzschutz bleiben voll wirksam.
     if (b->learnCatchTicks<20)
         pitch=LimitDrive(pitch,(0.5f+0.225f*b->learnCatchTicks++)*0.017453293f);
     float dt=ms*0.001f;
-    float feed=b->learnDrive ? (b->learnVref-b->learnPrevRef)/dt : 0;
-    b->learnPrevRef=b->learnVref;
-    int16_t target=LearnAdvance(&b->learnPitch,&b->motion,pitch,b->learnGyroD,dt,*actual,feed);
+    int16_t target;
+    if (b->learnDrive && b->learnProfileActive) {
+        uint32_t elapsed=b->pIMU->sampleMs-b->learnProfileStart;
+        // V3.59: Differenzenquotient auch beim Ueberfahren der
+        // Rampenecken exakt. Der erste Fahrbefehl folgt der Freigabe.
+        float x;
+        float profile=LearnProfile(elapsed,&x);
+        float previous=LearnProfile(elapsed>ms ? elapsed-ms : 0,&x);
+        float acceleration=(profile-previous)/dt;
+        float base=LimitDrive(profile+b->learnPathTrim,LEARN_PROFILE_SPEED);
+        // V3.61: Auch die Wegkorrektur darf kein Rueckwaertstempo
+        // erzwingen. Positive Rueckstellbewegungen bleiben moeglich.
+        // Profilableitung skalieren, nicht den wechselnden Faktor
+        // differenzieren (sonst Beschleunigungsstoesse beim Abfangen).
+        float share=LearnDriveShare(pitch);
+        b->motion.driveShare=share;
+        if (base<0) base*=share;
+        b->learnPitchRef=share*LimitDrive(b->learnPitchTrim+acceleration/9810.0f,
+                                         LEARN_PITCH_DEG*0.01745329252f);
+        acceleration*=share;
+        target=LearnWheelLoop(&b->learnPitch,&b->motion,pitch-b->learnPitchRef,
+            b->learnEffectiveD,dt,*actual,base,b->learnWheelV,acceleration);
+    } else {
+        // Stand und Einleitung behalten den Fangregler.
+        float feed=b->learnDrive && b->learnTipActive ?
+            LearnTipSpeed(b->pIMU->sampleMs-b->learnTipStart) : 0;
+        target=LearnAdvance(&b->learnPitch,&b->motion,pitch,b->learnEffectiveD,dt,*actual,feed,b->learnAxleV);
+    }
     b->motion.started=true;
-    if (fabsf(target*STEP_MM)>20.0f) { b->motion.fault="Sollweg >20 mm"; return; }
+    if (fabsf(target*STEP_MM)>LEARN_PATH_LIMIT(b)) { b->motion.fault="Sollweg Grenze"; return; }
+    // V3.51: Je Rad ab dem letzten bestaetigten Ziel zaehlen. Nur
+    // Gegenbewegungen unter H sperren, die Integration bleibt stetig.
+    int reverse=(w->target-target)*w->direction;
+    w->held=reverse>0 && reverse<b->ParamValue[a_learnHyst];
+    if (w->held) target=w->target;
+    if (b->learnTipActive) {
+        // V3.62: Dreiecksflaeche plus Fangreserve, auf ganze Schritte abrunden.
+        // Bei Erreichen der Grenze keine weitere positive Fahrt aufstauen.
+        int limit=b->learnTipBase[right]+(int)(LEARN_TIP_MAX_MM/STEP_MM);
+        if (target>limit || *actual>limit) {
+            b->motion.fault="Kippweg Grenze";
+            return;
+        }
+    }
+    // Auch beim Halten keine Ueberschreitung des realen Vorlaufs zulassen.
+    if (fabsf((float)target-*actual)>LEARN_LEAD) { b->motion.fault="Vorlauf >16"; return; }
     if (!StepperSetPos(motor,target)) { b->drivePositionFault=true; return; }
+    if (target!=w->target) w->direction=target>w->target ? 1 : -1;
     w->target=target;
     w->commands=1;
     b->stepRenable=!right;
@@ -826,8 +1049,16 @@ static void BalancerUpdatePitch(Balancer_t *b) {
         {
             b->learnCatchTicks = 0;
             b->learnGyroD = 0.0f;
+            b->notchBand=b->notchLow=b->learnNotch=b->learnEffectiveD=0.0f;
+            speedFilter.samples=speedFilter.count=speedFilter.next=0;
+            b->learnAxleV = b->learnGyroAngle = 0;
         }
-	    StepperIHold(b, true);					//IHold switched on
+        // V3.45: Ohne bestaetigte Stromvorgabe keinen Lernlauf starten.
+        if (!StepperIHold(b, true) && b->TaskMode == M_LearnDistCtrl)
+        {
+            b->motion.fault = "iHold I2C";
+            return;
+        }
         bool resetL = StepperResetPosition(b->pStepL);
         bool resetR = StepperResetPosition(b->pStepR);
         // Ohne bestaetigten Reset keine Diagnose mit unbekannter Ausgangslage.
@@ -880,6 +1111,10 @@ static void BalancerUpdatePitch(Balancer_t *b) {
     // und Gyrointegration behalten die ungefilterte korrigierte Rate.
     if (b->TaskMode == M_LearnDistCtrl)
     {
+        // V3.55: Parallelwinkel mit gleicher Anfangslage. Kein Einfluss
+        // auf Pitchfusion (0.995), D-Filter oder Sturzschutz.
+        if (!b->motion.started) b->learnGyroAngle=b->pIMU->pitch*57.29578f;
+        else b->learnGyroAngle+=(b->pIMU->gyro[2]-b->pIMU->gyroOffset)*b->pIMU->sampleDtMs*0.001f;
         b->learnGyroD = LearnFilterD(&b->learnPitch,b->learnGyroD, b->pIMU->gyro[2] - b->pIMU->gyroOffset);
         // V3.36: Auch bei Pitch null weiterintegrieren. Kein Distanz-PI,
         // Geschwindigkeits-PI oder direkter Schritt-PD in diesem Modus.
@@ -1278,6 +1513,12 @@ static void UpdateDriveFeedback(Balancer_t *b, uint16_t rawDist, int16_t curPosL
 bool BalancerCheckDriveSigns(const Balancer_t *b, TaskModus mode)
 {
     if (mode==M_LearnDistCtrl && (b->learnEditing ||
+        !(b->ParamValue[a_learnHyst]>=LEARN_H_MIN && b->ParamValue[a_learnHyst]<=LEARN_H_MAX) ||
+        b->ParamValue[a_learnHyst]!=roundf(b->ParamValue[a_learnHyst]) ||
+        b->learnPitch.kv10>LEARN_KV10_MAX ||
+        b->learnPitch.notchPercent>LEARN_NOTCH_MAX ||
+        b->learnPitch.notchPercent%LEARN_NOTCH_STEP ||
+        b->learnPitch.feedPercent>100 || b->learnPitch.feedPercent%LEARN_FF_STEP ||
         !(b->learnPitch.kp>=LEARN_KP_MIN && b->learnPitch.kp<=LEARN_KP_MAX) ||
         !(b->learnPitch.kd>=LEARN_KD_MIN && b->learnPitch.kd<=LEARN_KD_MAX)))
         return false;
@@ -1291,10 +1532,51 @@ bool BalancerCheckDriveSigns(const Balancer_t *b, TaskModus mode)
         ResetObjectFollow(&test);
         if (mode == M_LearnDistCtrl)
         {
+            // V3.55: Test beider Vorzeichen ohne realen Motorbefehl.
+            LearnMotion kvProbe={0};
+            LearnAdvance(&b->learnPitch,&kvProbe,0,0,TA_INNER,0,0,dir*10.0f);
+            if (fabsf(kvProbe.a+dir*b->learnPitch.kv10)>0.001f) return false;
+            // V3.52: Beide Richtungen vor der Freigabe rein rechnerisch
+            // pruefen. Bei Uebergeschwindigkeit muss sich der Sollpitch umkehren.
+            if (b->learnDrive) {
+                // V3.59: Beide Vorzeichen, Uebertempo und PD-Saettigung
+                // ohne Buszugriff pruefen. Kein Einfluss des alten Integrals.
+                LearnMotion inner={.balance=dir*50.0f};
+                LearnWheelLoop(&b->learnPitch,&inner,0,0,TA_INNER,0,dir*5,dir*7,0);
+                if (dir*inner.a>=0) return false;
+                LearnWheelLoop(&b->learnPitch,&inner,0,dir*20,TA_INNER,0,dir*5,0,dir*50);
+                if (dir*inner.a<=0 || fabsf(inner.pitchV)>LEARN_PD_V_MAX) return false;
+                // V3.53: Profil und additive Vorsteuerung ohne Motorbefehl testen.
+                float x;
+                // V3.54: Vorzeichen des Impulses und Uebergang bei -15 mm/s.
+                // V3.62: Keine festen Stuetzstellen aus einer alten Impulsform.
+                if (!(LEARN_TIP_VMAX_MM_S>0 && LEARN_TIP_VMAX_MM_S<=LEARN_V_MAX) ||
+                    LEARN_TIP_VMAX_MM_S*1000.0f/LEARN_TIP_ACCEL_MS>LEARN_A_MAX ||
+                    LEARN_TIP_MAX_MM>5.0f ||
+                    LearnTipSpeed(0)!=0 ||
+                    fabsf(LearnTipSpeed(LEARN_TIP_ACCEL_MS)-LEARN_TIP_VMAX_MM_S)>0.001f ||
+                    LearnTipSpeed(LEARN_TIP_DURATION_MS)!=0 ||
+                    LearnDriveShare(0)!=1 || fabsf(LearnDriveShare(0.017453293f)-0.5f)>0.001f ||
+                    LearnDriveShare(0.035f)!=0 ||
+                    fabsf(LearnProfile(300,&x)+15)>0.001f || LearnProfile(750,&x)!=-25 || fabsf(x+12.5f)>0.001f ||
+                    LearnProfile(LEARN_PROFILE_MS,&x)!=0 || x!=-25) return false;
+                LearnMotion probe={0};
+                LearnAdvance(&b->learnPitch,&probe,0,0,TA_INNER,0,dir*1.0f,0);
+                LearnAdvance(&b->learnPitch,&probe,0,0,TA_INNER,0,dir*1.0f,0);
+                if (fabsf(probe.v-dir)>0.001f || dir*probe.pos<=0) return false;
+                float v=LearnSpeedTarget(0,dir*5.0f);
+                float ref=LearnPitchTarget(v);
+                LearnMotion tip={0};
+                LearnAdvance(&b->learnPitch,&tip,-ref,0,TA_INNER,0,0,0);
+                if (dir*v<=0 || dir*ref<=0 || dir*tip.a>=0 ||
+                    dir*LearnPitchTarget(v-dir*8.0f)>=0 ||
+                    fabsf(LearnPitchTarget(dir*50.0f))>0.008727f) return false;
+            }
             // V3.42: Nur lokale Tests, keine realen Kippwinkel oder Motorbefehle.
             // Kp ist oben auf den positiven Bereich geprueft. Bei 20 % von
             // a_max ergeben vier 7-ms-Takte ca. 1,09 Mikroschritte. So wird
-            // der P-Test auch bei Kp=4000 nicht auf null gerundet.
+            // der P-Test auch bei Kp=50 nicht auf null gerundet. V3.48:
+            // Die grossen virtuellen Testwinkel wirken nur auf LearnMotion m.
             const float angleAtLimit=LEARN_A_MAX/b->learnPitch.kp;
             const float signAngle=0.20f*angleAtLimit;
             for (int gyro=0;gyro<2;++gyro)
@@ -1302,18 +1584,20 @@ bool BalancerCheckDriveSigns(const Balancer_t *b, TaskModus mode)
                 LearnMotion m={0};
                 float rate=LearnFilterD(&b->learnPitch,0,dir*20.0f);
                 int16_t target=0;
-                for (int k=0;k<4;++k)
-                    target=LearnAdvance(&b->learnPitch,&m,gyro ? 0 : dir*signAngle,gyro ? rate : 0,TA_INNER,0,0);
+                // V3.51: Bei Kd=500 liefert der virtuelle Gyrotest in vier
+                // Takten erst 0,44 Schritte. Sechs Takte vermeiden Rundung auf 0.
+                for (int k=0;k<(gyro ? 6 : 4);++k)
+                    target=LearnAdvance(&b->learnPitch,&m,gyro ? 0 : dir*signAngle,gyro ? rate : 0,TA_INNER,0,0,0);
                 if (dir*target<=0 || dir*m.v<=0) return false;
                 float v=m.v;
-                LearnAdvance(&b->learnPitch,&m,0,0,TA_INNER,target,0);
+                LearnAdvance(&b->learnPitch,&m,0,0,TA_INNER,target,0,0);
                 if (m.v!=v) return false;
             }
             // V3.42: 10 % Reserve ueber a_max, damit auch bei Rundung
             // alle drei Grenzen (a, v und Vorlauf) sicher angesprochen werden.
             const float limitAngle=1.10f*angleAtLimit;
-            LearnMotion blocked={.v=dir*LEARN_V_MAX,.pos=dir*LEARN_LEAD};
-            if (LearnAdvance(&b->learnPitch,&blocked,dir*limitAngle,0,TA_INNER,0,0)!=dir*LEARN_LEAD ||
+            LearnMotion blocked={.v=dir*LEARN_V_MAX,.balance=dir*LEARN_V_MAX,.pos=dir*LEARN_LEAD};
+            if (LearnAdvance(&b->learnPitch,&blocked,dir*limitAngle,0,TA_INNER,0,0,0)!=dir*LEARN_LEAD ||
                 blocked.limits!=7 || dir*blocked.v<=0 || dir*blocked.correction>=0 ||
                 fabsf(blocked.dv)>LEARN_A_MAX*TA_INNER+0.001f) return false;
             continue;
@@ -1481,34 +1765,47 @@ void BalancerReturnToMenu(Balancer_t *b)
     oldButtPos = modif = 0;
 }
 
-// V3.41: Beide Werte vor der Vorpruefung anzeigen. Gelb markiert
-// den aktiven Wert. Beim Drehen nur dessen Zeile neu zeichnen.
-static void LearnShowGain(const Balancer_t *b, bool kd)
+// V3.51: Ein gemeinsames Raster fuer Drehgeber und TFT. Erst der
+// letzte Druck uebernimmt den Entwurf, B1 verwirft ihn.
+enum { FIELD_KP, FIELD_KD, FIELD_KV, FIELD_NOTCH, FIELD_FF };
+static const struct { const char *label; int low,high,step; } learnFields[]={
+    {"Kp",LEARN_KP_MIN,LEARN_KP_MAX,LEARN_KP_STEP},
+    {"Kd",LEARN_KD_MIN,LEARN_KD_MAX,LEARN_KD_STEP},
+    {"Kv",0,LEARN_KV10_MAX,1},
+    {"Sper",0,LEARN_NOTCH_MAX,LEARN_NOTCH_STEP},
+    {"FF",0,100,LEARN_FF_STEP}
+};
+static int LearnFieldValue(const Balancer_t *b, unsigned i)
 {
-    char line[20];
-    snprintf(line,sizeof line,"%s  %5d",kd ? "Kd" : "Kp",
-             (int)(kd ? b->learnDraft.kd : b->learnDraft.kp));
-    tftPrintColor(line,8,kd ? 44 : 26,kd==b->learnEditKd ? tft_YELLOW : tft_CYAN);
+    return i==FIELD_FF ? b->learnDraft.feedPercent :
+           i==FIELD_NOTCH ? b->learnDraft.notchPercent :
+           i==FIELD_KV ? b->learnDraft.kv10 :
+           i==FIELD_KD ? (int)b->learnDraft.kd : (int)b->learnDraft.kp;
 }
 
-static void LearnSelectGain(Balancer_t *b, bool kd)
+static void LearnShowGain(const Balancer_t *b, unsigned i)
 {
-    b->learnEditKd=kd;
-    oldButtPos=kd ? ((int)b->learnDraft.kd-LEARN_KD_MIN)/LEARN_KD_STEP
-                  : ((int)b->learnDraft.kp-LEARN_KP_MIN)/LEARN_KP_STEP;
+    char line[20];
+    if (i==FIELD_KV) snprintf(line,sizeof line,"Kv     %u.%u /s",b->learnDraft.kv10/10,b->learnDraft.kv10%10);
+    else if (i==FIELD_NOTCH) snprintf(line,sizeof line,"2.35Hz %3u %%",(unsigned)b->learnDraft.notchPercent);
+    else snprintf(line,sizeof line,"%-4s %5d%s",learnFields[i].label,LearnFieldValue(b,i),
+             i==FIELD_FF ? " %" : "");
+    tftPrintColor(line,8,15+14*i,i==b->learnField ? tft_YELLOW : tft_CYAN);
+}
+
+static void LearnSelectGain(Balancer_t *b, unsigned i)
+{
+    b->learnField=i;
+    oldButtPos=(LearnFieldValue(b,i)-learnFields[i].low)/learnFields[i].step;
     setRotaryPosition(oldButtPos);
-    LearnShowGain(b,false);
-    LearnShowGain(b,true);
-    // V3.42: Editor und Anzeige teilen dieselben Grenzen. Linke
-    // Leerstellen ueberschreiben beim Wechsel die laengere Kp-Zeile.
+    unsigned last=b->learnDrive ? FIELD_FF : FIELD_NOTCH;
+    for (unsigned j=0;j<=last;++j) LearnShowGain(b,j);
     char range[21];
-    snprintf(range,sizeof range,"%5d..%5d +/-%3d",
-             kd ? LEARN_KD_MIN : LEARN_KP_MIN,
-             kd ? LEARN_KD_MAX : LEARN_KP_MAX,
-             kd ? LEARN_KD_STEP : LEARN_KP_STEP);
-    tftPrintColor(range,0,64,tft_CYAN);
-    tftPrintColor(kd ? "Druck: Vorpruefung" : "Druck: weiter Kd  ",8,84,tft_GREEN);
-    // Keine zweite Bestaetigung durch Prellen beim Seitenwechsel.
+    snprintf(range,sizeof range,"%5d..%5d +/-%3d ",learnFields[i].low,learnFields[i].high,learnFields[i].step);
+    tftPrintColor(i==FIELD_KV ? "0.0..2.0 +/-0.1 /s" : range,0,85,tft_CYAN);
+    tftPrintColor(i==last ? "Druck: Vorpruefung" :
+                  i==FIELD_NOTCH ? "Druck: weiter FF  " : i==FIELD_KV ? "Druck: Sperre     " :
+                  i==FIELD_KD ? "Druck: weiter Kv  " : "Druck: weiter Kd  ",8,99,tft_GREEN);
     (void)getRotaryPushButton();
 }
 
@@ -1517,8 +1814,8 @@ void BalancerBeginLearnEdit(Balancer_t *b)
     b->learnEditing=true;
     b->learnDraft=b->learnPitch;
     setLED(BLUE);
-    tftPrintColor("B1: Zurueck",8,100,tft_CYAN);
-    LearnSelectGain(b,false);
+    tftPrintColor("B1: Zurueck",8,112,tft_CYAN);
+    LearnSelectGain(b,FIELD_KP);
 }
 
 /**
@@ -1547,28 +1844,30 @@ static void BalancerParamEdit(Balancer_t *b) {
 	const int yLine = 14;
 	char strT[32];
 
-    // V3.41: Erst nach der Kd-Bestaetigung beide Werte uebernehmen.
+    // V3.56: Stand endet mit Sperre, nur Fahrt fragt zusaetzlich FF ab.
     // Bis dahin bleiben Laufparameter, normale PID und Flash unangetastet.
     if (b->TaskMode == M_LearnDistCtrl) {
         if (!b->learnEditing) return;
-        bool kd=b->learnEditKd;
-        int low=kd ? LEARN_KD_MIN : LEARN_KP_MIN;
-        int step=kd ? LEARN_KD_STEP : LEARN_KP_STEP;
-        int maxIndex=((kd ? LEARN_KD_MAX : LEARN_KP_MAX)-low)/step;
+        unsigned i=b->learnField;
+        int low=learnFields[i].low, step=learnFields[i].step;
+        int maxIndex=(learnFields[i].high-low)/step;
         int index=getRotaryPosition();
         if (index<0 || index>maxIndex) {
             index=index<0 ? 0 : maxIndex;
             setRotaryPosition(index);
         }
         if (index!=oldButtPos) {
-            if (kd) b->learnDraft.kd=low+index*step;
+            if (i==FIELD_FF) b->learnDraft.feedPercent=low+index*step;
+            else if (i==FIELD_NOTCH) b->learnDraft.notchPercent=low+index*step;
+            else if (i==FIELD_KV) b->learnDraft.kv10=low+index*step;
+            else if (i==FIELD_KD) b->learnDraft.kd=low+index*step;
             else b->learnDraft.kp=low+index*step;
-            LearnShowGain(b,kd);
+            LearnShowGain(b,i);
             oldButtPos=index;
         }
         if (getRotaryPushButton()==1) {
-            if (!kd) {
-                LearnSelectGain(b,true);
+            if (i<(b->learnDrive ? FIELD_FF : FIELD_NOTCH)) {
+                LearnSelectGain(b,i+1);
                 return;
             }
             b->learnPitch=b->learnDraft;
@@ -1583,7 +1882,9 @@ static void BalancerParamEdit(Balancer_t *b) {
 	// Button press: cycle to next parameter
 	if (getRotaryPushButton()) {
 		// Den festen 100-mm-Sollabstand im Parametereditor ueberspringen.
-        if (++modif == a_dSP) ++modif;
+        ++modif;
+        // V3.53: Auch im allgemeinen Editor keine Hystereseabfrage.
+        if (modif==a_dSP || modif==a_learnHyst) ++modif;
         if (modif >= PARAM_COUNT) {
 			modif = 0;
 		}

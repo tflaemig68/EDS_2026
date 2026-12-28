@@ -4,17 +4,37 @@
 // V3.36: Ein Messwert pro Pitch-Takt. Nur der adressierte Motor
 // liefert Ist und Ziel. A ist der begrenzte Eingang des v-Integrators.
 typedef struct {
-    uint16_t ms,dt;
-    int16_t pitch,gyro,p,d,a,v100,pos100,actual,target,path,axle10;
+    // V3.51: 36 Byte pro 7-ms-Takt. dt wird vor Aufzeichnung auf 1..21 geprueft.
+    // V3.55: Vorlauf in 0,01 Schritten, dV beim Export aus v bilden.
+    // So bleiben fuer beide Winkel je 16 Bit ohne groesseren 7-ms-Puffer.
+    int16_t rawLead100, gyroAngle1000;
+    uint16_t ms;
+    int16_t gyro,p,d,a,v100,pos100,speed100;
+    // V3.56: +/-35 mm = +/-325 Schritte, Vorlauf maximal +/-16.
+    // Das bestaetigte Ziel beim Export aus Ist und Differenz bilden.
+    signed short actual:10, lead:6;
+    int16_t notch100, effective100;
     // V3.37: Hundertstel mm/s bzw. Hundertstel Mikroschritte.
     // V3.38: Tatsaechlicher D-Filterausgang neben dem offsetkorrigierten
     // Eingang im selben 7-ms-Takt. Fuellt die Luecke vor rawLead100.
-    int16_t dv100, correction100, gyroD100;
-    int32_t rawLead100; // auch bei gegensaetzlichem Zaehlerstand ohne Ueberlauf
-    uint16_t tof;
-    int16_t ref100; // V3.43: tatsaechlich eingespeister Sollwert in 0,01 mm/s
-    uint8_t side,limits,pair,quiet;
+    int16_t accAngle100, correction100, gyroD100;
+    // 0,14 rad Sturzgrenze < 8022 mGrad, Sollpitch maximal +/-500.
+    // dt aus aufeinanderfolgenden MPU-Zeitstempeln rekonstruieren.
+    signed int pitch:15, pitchRefMdeg:10;
+    unsigned int side:1, limits:3, pair:1, quiet:1, held:1;
 } LearnRow;
+_Static_assert(sizeof(LearnRow)==36, "Check RAM budget for 15 s");
+// V3.57: Nur das Radpaar liefert den unabhaengigen Weg fuer die Driftwache.
+// Die interpolierte Geschwindigkeit liegt dagegen bei jedem Motorbefehl vor.
+// V3.52: Zusaetzliche Kaskadenwerte nur bei neuer Achsmessung speichern.
+// 7-ms-Zeile und Groesse des Standpuffers bleiben unveraendert.
+typedef struct {
+    uint16_t tof;
+    int16_t axle10, relative100, command100, error100;
+    int16_t wheelSum, path100; // Summe L+R ab erstem Paar, Achsweg in 0,01 mm
+} LearnPair;
+static LearnPair pairRows[340];
+static unsigned pairCount;
 enum { MPU_CAPACITY = 4000 };
 typedef struct __attribute__((packed)) {
     // V3.19: Bei dt > 60 ms endet die MPU-Pruefung sofort. Der letzte
@@ -25,10 +45,25 @@ typedef struct __attribute__((packed)) {
     // Integrale genuegen dem Vorzeichentest. Export erst nach Motorstopp.
 } MpuRow;
 // V3.43: MPU-Rohdaten werden nur bei Abbruch vor Freigabe gesendet.
-// Nach der Vorpruefung nutzt der 10-s-Log dieselben 20 kB. Die letzte
+// Nach der Vorpruefung nutzt der Motor-Log dieselben 20 kB. Die letzte
 // MPU-Probe fuer Zusammenfassung und B1 bleibt separat erhalten.
-static union { LearnRow run[DIAG_COUNT]; MpuRow check[MPU_CAPACITY]; } samples;
-#define logRows samples.run
+// V3.62: Zeit bis zur Freigabe haengt jetzt von der Rampendauer ab.
+// Den freien Teil des Standpuffers fuer echte 7-ms-Reglerwerte nutzen.
+// Zugriff ueber das jeweils aktive Union-Mitglied, auch beim Wiederholen.
+typedef struct {
+    int16_t wheel100,ref100,pitchV100,speedA10,feedA10;
+    uint16_t share1000; // V3.61: Tatsaechlicher Faktor vor der PD-Addition
+} InnerRow;
+// Auch bei spaetestem Kippstart muss der komplette Nachlauf in den Log passen.
+enum { DRIVE_ROWS = 1660 };
+_Static_assert(DRIVE_START_LIMIT_MS+LEARN_TIP_TIMEOUT_MS+PROFILE_MS+SETTLE_MS
+               <= (DRIVE_ROWS-2)*7u, "Tip duration exceeds drive log");
+typedef struct { LearnRow rows[DRIVE_ROWS]; InnerRow inner[760]; } DriveLog;
+_Static_assert(sizeof(DriveLog)<=sizeof(LearnRow)*DIAG_COUNT,"Drive RAM");
+static union { LearnRow run[DIAG_COUNT]; DriveLog drive; MpuRow check[MPU_CAPACITY]; } samples;
+static bool driveLog;
+static unsigned innerStart;
+#define logRows (driveLog ? samples.drive.rows : samples.run)
 #define mpuRows samples.check
 static int16_t lastMpuAngle;
 static unsigned logCount,logTrials;
@@ -37,25 +72,45 @@ static char logResult[32];
 
 static void LearnRecord(Balancer_t *b, bool pair)
 {
-    if (logCount>=DIAG_COUNT) { logOverflow=true; return; }
+    if (!logCount) { driveLog=b->learnDrive; innerStart=DIAG_COUNT; }
+    if (logCount>=(driveLog ? DRIVE_ROWS : DIAG_COUNT) || (pair && pairCount>=sizeof pairRows/sizeof pairRows[0])) { logOverflow=true; return; }
     const LearnMotion *m=&b->motion;
+    if (driveLog && b->learnProfileActive) {
+        if (innerStart==DIAG_COUNT) innerStart=logCount;
+        unsigned k=logCount-innerStart;
+        if (k>=760u) { logOverflow=true; return; }
+        samples.drive.inner[k]=(InnerRow){lroundf(b->learnWheelV*100),
+            lroundf(m->wheelRef*100),lroundf(m->pitchV*100),
+            lroundf(m->speedA*10),lroundf(m->feedA*10),lroundf(m->driveShare*1000)};
+    }
     bool right=b->diagR.commands!=0;
     LearnRow *r=&logRows[logCount];
     *r=(LearnRow){
-        .ms=b->pIMU->sampleMs-learn.started, .dt=logCount ? b->pIMU->sampleDtMs : 7,
+        .ms=b->pIMU->sampleMs-learn.started,
         .pitch=lroundf(b->pIMU->pitch*57295.78f),
         .gyro=lroundf((b->pIMU->gyro[2]-b->pIMU->gyroOffset)*100),
         .gyroD100=lroundf(b->learnGyroD*100),
+        .notch100=lroundf(b->learnNotch*100), .effective100=lroundf(b->learnEffectiveD*100),
         .p=lroundf(m->p), .d=lroundf(m->d), .a=lroundf(m->a),
-        .dv100=lroundf(m->dv*100), .correction100=lroundf(m->correction*100),
-        .rawLead100=lroundf(m->rawLead*100), .v100=lroundf(m->v*100), .pos100=lroundf(m->pos*100),
+        .gyroAngle1000=lroundf(fminf(32767,fmaxf(-32768,b->learnGyroAngle*1000))),
+        .accAngle100=lroundf(b->pIMU->pitchAccel*5729.578f), .correction100=lroundf(m->correction*100),
+        .rawLead100=lroundf(fmaxf(-32768,fminf(32767,m->rawLead*100))), .v100=lroundf(m->v*100), .pos100=lroundf(m->pos*100),
         .side=right, .actual=right ? b->curMotR : b->curMotL,
-        .target=right ? b->diagR.target : b->diagL.target, .limits=m->limits,
-        .pair=pair, .path=lroundf(zero.path*100), .axle10=lroundf(b->axleSpeed*10),
-        .tof=pair && !b->pTOF->TOF_measuringage ? b->pTOF->distanceFromTOF : 0
+        .lead=right ? b->diagR.target-b->curMotR : b->diagL.target-b->curMotL,
+        .limits=m->limits,
+        .pair=pair, .speed100=lroundf(b->learnAxleV*100)
     };
-    r->ref100=lroundf(b->learnVref*100);
+    if (pair) {
+        pairRows[pairCount]=(LearnPair){.relative100=INT16_MIN};
+        pairRows[pairCount].wheelSum=zero.wheelSum;
+        pairRows[pairCount].path100=lroundf(zero.path*100);
+        pairRows[pairCount].axle10=lroundf(b->axleSpeed*10);
+        pairRows[pairCount].tof=b->pTOF->TOF_measuringage ? 0 : b->pTOF->distanceFromTOF;
+        ++pairCount;
+    }
+    r->pitchRefMdeg=lroundf(b->learnPitchRef*57295.78f);
     r->quiet=zero.quiet;
+    r->held=right ? b->diagR.held : b->diagL.held;
     ++logCount;
     b->diagL.commands=b->diagR.commands=0;
 }
@@ -176,8 +231,7 @@ typedef struct {
 static StartRow startRows[START_CAPACITY];
 static unsigned startCount;
 
-// Ergebnis bleibt bis zur Bestaetigung im RAM. B1 kann die Uebertragung
-// wiederholen, auch wenn der PC erst nach der Fahrt angeschlossen wurde.
+// V3.52: Die letzte Messung bleibt bis zur naechsten Testauswahl im RAM.
 static void LearnExport(const Balancer_t *b)
 {
     LearnSerialInit();
@@ -192,13 +246,48 @@ static void LearnExport(const Balancer_t *b)
                   learn.faultRight ? learn.faultRight : "-");
     LearnLine("Versuche: %u | Messwerte: %u | Takt: %lu ms%s", logTrials, logCount,
               (unsigned long)bala.StepTaskTick, logOverflow ? " | Puffer voll" : "");
-    LearnLine("Profil %s | Dauer 10000 ms | Ruhig ab %lu ms | Fahrt ab %lu ms",
-              b->learnDrive ? "Fahrt" : "Stand",(unsigned long)zero.quietMs,(unsigned long)zero.driveMs);
+    // V3.50: InitTest hat keine Motorlaufzeit.
+    LearnLine("Profil %s | Dauer %u ms | Ruhig ab %lu ms | Fahrt ab %lu ms",
+              initTestOnly ? "InitTest" : b->learnDrive ? "Fahrt" : "Stand",
+              initTestOnly ? 0u : LearnDuration(b),(unsigned long)zero.quietMs,(unsigned long)zero.driveMs);
+    // V3.54: Messfenster vor dem aktuellen Lauf, auch bei B1-Replay.
+    // V3.62: Bruchteile eines Millimeters erhalten. Der PC bezieht
+    // Rampenzeit, Spitze und Grenzen aus demselben Firmwarestand.
+    LearnLine("Kippstart %lu ms | Grenze %ld um | Timeout %lu ms",(unsigned long)zero.tipMs,
+              lroundf(1000*LEARN_TIP_MAX_MM),(unsigned long)LEARN_TIP_TIMEOUT_MS);
+    LearnLine("Impuls %ld um | %lu ms | Delta %ld mGrad | Freigabe 500..1500 mGrad | Spitze %ld um/s",
+              lroundf(1000*LEARN_TIP_PATH_MM),(unsigned long)LEARN_TIP_DURATION_MS,
+              lroundf(1000*LEARN_TIP_DROP_DEG),lroundf(1000*LEARN_TIP_VMAX_MM_S));
+    if (b->learnDrive) {
+        // V3.60: Grenzwerte fuer Start und laufende Fahrt getrennt ausgeben.
+        LearnLine("Fahrt mGrad | Start +/- %ld | Startsigma %ld | Impuls bis Ende +/- %ld | Pendelsigma %ld",
+                  lroundf(1000*LEARN_DRIVE_READY_DEG),lroundf(1000*LEARN_DRIVE_SIGMA_DEG),
+                  lroundf(1000*LEARN_DRIVE_LIMIT_DEG),lroundf(1000*LEARN_DRIVE_SWING_DEG));
+        if (zero.angleStopMs)
+            LearnLine("Winkelstopp bei %lu ms | Pitch %ld mGrad",(unsigned long)zero.angleStopMs,
+                      lroundf(zero.angleStopDeg*1000));
+    }
+    LearnLine("Gyro [mdeg/s] Referenz %ld | vorhanden %u | verworfen %u | letzter Bias/Sigma %ld/%ld",
+              lroundf(zero.previousBias*1000),(unsigned)zero.hadBias,learnBiasRejects,
+              lroundf(rejectedBias*1000),lroundf(rejectedSigma*1000));
+    // V3.45: Sollwerte exportieren, da beim Versand schon der Stopstrom gilt.
+    // TMC222 Kap. 5.3.2: ein Vollschritt bei Vmin = 99/32 FS/s.
+    // PowerShell rekonstruiert die Wechsel aus Ist/Ziel ohne zusaetzliche
+    // I2C-Zugriffe oder weitere RAM-Belegung pro 7-ms-Messwert.
+    LearnLine("TMC222 Modell: IRun %u | IHold %u | Vmax %u | Vmin %u | Nachlauf 323 ms",
+              (unsigned)StepPaValue[0], (unsigned)StepPaValue[1],
+              (unsigned)tmcVmaxIndex, (unsigned)StepPaValue[2]);
     LearnLine("D-Filter Alpha100 %ld",lroundf(100*b->learnPitch.alpha));
-    LearnLine("Variante B | Abfangen bis 3500 ms | Balance ab %lu ms | Rueckfuehrung %ld ms",
-              (unsigned long)zero.stableSince,lroundf(1000*LEARN_TRACK_S));
-    LearnLine("Lerntest: Pitch-PD KP %ld KD %ld | a/v/Vorlauf max %ld mm/s2 / %ld mm/s / %u Schritte | aeussere Regler aus",
-              lroundf(b->learnPitch.kp),lroundf(b->learnPitch.kd),lroundf(LEARN_A_MAX),lroundf(LEARN_V_MAX),LEARN_LEAD);
+    // V3.49: Dieselben Grenzen wie in LearnWatch auch bei B1-Replay ausgeben.
+    LearnLine("Variante B | Abfangen bis %u ms | Balance ab %lu ms | Rueckfuehrung %ld ms",
+              (unsigned)CATCH_LIMIT_MS, (unsigned long)zero.stableSince,lroundf(1000*LEARN_TRACK_S));
+    LearnLine("Abfangfenster: +/-%u cdeg fuer %u ms", b->learnDrive ? (unsigned)lroundf(100*LEARN_DRIVE_LIMIT_DEG) : (unsigned)CATCH_ANGLE_CDEG, (unsigned)CATCH_HOLD_MS);
+    LearnLine("Lerntest: Pitch-PD KP %ld KD %ld | a/v/Vorlauf max %ld mm/s2 / %ld mm/s / %u Schritte | %s",
+              lroundf(b->learnPitch.kp),lroundf(b->learnPitch.kd),lroundf(LEARN_A_MAX),lroundf(LEARN_V_MAX),LEARN_LEAD,
+              b->learnDrive ? "Kaskade -25 mm" : "aeussere Regler aus");
+    // Kennung trennt das erweiterte Format vom ersten V3.52-Build.
+    LearnLine("Rueck25 | Kx100 %ld | Kv1000 %ld | PitchMax_mdeg %ld | Filter_ms 0",
+                  lroundf(LEARN_PATH_K*100),lroundf(LEARN_SPEED_K*1000),lroundf(LEARN_PITCH_DEG*1000));
     // Nullpunkt ist ab Neigen bis einschliesslich Fahrt fest. Originalrate
     // im Protokoll behalten, damit die Korrektur nachvollziehbar bleibt.
     LearnLine("Gyro Z Offset [0.001 Grad/s]: %ld | Sigma %ld | %s",
@@ -218,9 +307,18 @@ static void LearnExport(const Balancer_t *b)
     LearnLine("Geometrie: Rad_um %ld | Schritte %ld | MPU/TOF ab Achse %ld/%ld mm",
               lroundf(WHEEL_CIRC_MM * 1000), lroundf(STEPS_PER_REV),
               lroundf(MPU_ARM_MM), lroundf(TOF_ARM_MM));
-    LearnLine("Gyro-Vorzeichen: %s | Einzelrad 14 ms | Radpaar 49 ms", learn.gyroStage == 3 ? "OK" : "nicht bestaetigt");
+    LearnLine("Gyro-Vorzeichen: %s | Einzelrad 14 ms | Radpaar 49 ms",
+              initTestPassed ? "InitTest OK" : "nicht bestaetigt");
+    // V3.53: Stand und InitTest haben keinen aktiven Fahranteil.
+    unsigned ff=b->learnDrive ? b->learnPitch.feedPercent : 0u;
+    LearnLine("FF Prozent %u | Profil 25 mm/s | Rampe 50 mm/s2",ff);
+    LearnLine("Notch Prozent %u | f0_mHz 2350 | Q 3",(unsigned)b->learnPitch.notchPercent);
+    LearnLine("Radkreis K %ld | PDmax %ld mm/s | Fenster 6 | g 9810 mm/s2",
+              lroundf(LEARN_INNER_K),lroundf(LEARN_PD_V_MAX));
+    LearnLine("Kv10 %u | Interpolation 7 ms | Fenster 6/28 | Schwellen 3/7 mm/s | Gyrogewicht 995/1000",(unsigned)b->learnPitch.kv10);
+    LearnLine("Hysterese: Umkehr ab %u Mikroschritten",(unsigned)b->ParamValue[a_learnHyst]);
     LearnLine("MPU-Test: %u Werte | Phase %s | max. dt %lu ms", mpuCount,
-              learn.gyroStage == 3 ? "fertig" : stages[learn.gyroStage], (unsigned long)mpuMaxDt);
+              learn.gyroStage == 3 ? (initTestOnly ? "fertig" : "Ruheabgleich") : stages[learn.gyroStage], (unsigned long)mpuMaxDt);
     if (mpuCount)
     {
         unsigned lastStage = learn.gyroStage == 3 ? 2 : learn.gyroStage;
@@ -232,8 +330,8 @@ static void LearnExport(const Balancer_t *b)
                       lroundf(learn.correlation*1000));
     }
     LearnLine("PARAMETERS");
-    if (logTrials) LearnLine("Versuch 1: %s, Sollpitch 0 Grad",
-                             b->learnDrive ? "Fahrprofil -5/+5 mm/s" : "Standtest");
+    if (logTrials) LearnLine("Versuch 1: %s",
+                             b->learnDrive ? "Rueckwaerts 25 mm" : "Standtest, Sollpitch 0 Grad");
     // V3.35: Nach Motorfreigabe genuegen die Kennwerte der Vorpruefung.
     // Bei Startfehlern bleiben beide Rohdatenbloecke zur Diagnose erhalten.
     if (!logTrials)
@@ -272,16 +370,43 @@ static void LearnExport(const Balancer_t *b)
     }
     // V3.36: Nur bei einer neuen 49-ms-Messung die drei Zusatzwerte senden.
     LearnLine("CSV %u",logCount);
-    LearnLine("ms;dt;Pitch_mdeg;Gz100;Rad;Ist;Ziel;P;D;A;V100;S100;Limit;dV100;Korr100;Vorlauf100;GzD100;VRef100;Ruhig[;TOF;Achse10;Weg100]");
-    for (unsigned i=0;i<logCount && !logFailed;++i)
+    LearnLine("ms;dt;Pitch_mdeg;Gz100;Rad;Ist;Ziel;P;D;A;V100;S100;Limit;dV100;Korr100;Vorlauf100;GzD100;VRef100;Ruhig;Halt1;XSoll100;PitchSoll_mdeg;VFF100;VBal100;VKipp100;GyroPitch1000;AccPitch100;GzNotch100;GzEff100;VObs100;Innen;VRad100;VRadSoll100;VPD100;AV10;AFF10;Anteil1000;VKippGyro100;VAchseGyro100[;TOF;Achse10;Weg100;XIst100;VReg100;VErr100;RadSum]");
+    for (unsigned i=0,j=0;i<logCount && !logFailed;++i)
     {
         const LearnRow *r=&logRows[i];
-        char extra[48]="";
-        if (r->pair) snprintf(extra,sizeof extra,";%u;%d;%d",r->tof,r->axle10,r->path);
-        LearnLine("%u;%u;%d;%d;%c;%d;%d;%d;%d;%d;%d;%d;%u;%d;%d;%ld;%d;%d;%u%s",
-                  r->ms,r->dt,r->pitch,r->gyro,r->side?'R':'L',r->actual,r->target,
-                  r->p,r->d,r->a,r->v100,r->pos100,r->limits,r->dv100,r->correction100,(long)r->rawLead100,r->gyroD100,r->ref100,r->quiet,extra);
+        bool active=driveLog && i>=innerStart;
+        InnerRow loop=active ? samples.drive.inner[i-innerStart] : (InnerRow){0};
+        char extra[80]="";
+        if (r->pair) {
+            const LearnPair *q=&pairRows[j++];
+            snprintf(extra,sizeof extra,";%u;%d;%d;%d;%d;%d;%d",q->tof,q->axle10,q->path100,
+                     q->relative100,q->command100,q->error100,q->wheelSum);
+        }
+        // Die analytische Referenz erst beim Versand aus dem Zeitstempel
+        // rekonstruieren, auch bei B1-Wiederholung und vorzeitigem Stopp.
+        float x=0, v=0;
+        if (zero.driveMs && r->ms>=zero.driveMs) v=LearnProfile(r->ms-zero.driveMs,&x);
+        // V3.53: Identischer MPU-Zeitstempel und Profil wie im Regler.
+        // Rundungsrest und Begrenzung beim wirksamen Balanceanteil lassen.
+        // V3.61: VFF ist die freigegebene Profilreferenz. AFF10 bleibt
+        // die real aufgeschaltete Beschleunigung im inneren Regler.
+        long ff100=lroundf(v*ff*loop.share1000*0.001f);
+        // Diagnose erst beim Export: Radtempo plus Gyro vor der Sperre.
+        // Wegen unterschiedlicher Messalter nicht in den Kreis einspeisen.
+        long tilt100=active ? lroundf(WHEEL_RADIUS_MM*r->gyroD100*0.01745329252f) : 0;
+        // Bestaetigung erfolgt erst NACH dem Befehl im Freigabetakt.
+        long tip100=zero.tipMs && r->ms>=zero.tipMs && (!zero.driveMs || r->ms<=zero.driveMs)
+            ? lroundf(100*LearnTipSpeed(r->ms-zero.tipMs)) : 0;
+        LearnLine("%u;%u;%d;%d;%c;%d;%d;%d;%d;%d;%d;%d;%u;%d;%d;%ld;%d;%ld;%u;%u;%ld;%d;%ld;%ld;%ld;%d;%d;%d;%d;%d;%u;%d;%d;%d;%d;%d;%u;%ld;%ld%s",
+                  r->ms,i ? r->ms-logRows[i-1].ms : 7,r->pitch,r->gyro,r->side?'R':'L',r->actual,r->actual+r->lead,
+                  r->p,r->d,r->a,r->v100,r->pos100,r->limits,r->v100-(i ? logRows[i-1].v100 : 0),r->correction100,(long)r->rawLead100,r->gyroD100,lroundf(v*100),r->quiet,r->held,lroundf(x*100),r->pitchRefMdeg,ff100,r->v100-ff100-tip100,tip100,r->gyroAngle1000,r->accAngle100,r->notch100,r->effective100,r->speed100,(unsigned)active,
+                  loop.wheel100,loop.ref100,loop.pitchV100,loop.speedA10,loop.feedA10,(unsigned)loop.share1000,tilt100,loop.wheel100+tilt100,extra);
     }
     LearnLine("END BALi %u", logCount);
+    // V3.52: TXE bedeutet nur freies Datenregister. Erst TC bestaetigt
+    // das letzte Stopbit. PA2 ist nur TX, keine Empfangsquittung vom PC.
+    uint32_t sentAt=measurementMs;
+    while (!logFailed && !(USART2->SR & USART_SR_TC))
+        if (measurementMs-sentAt>100u) logFailed=true;
     if (logFailed) setLED(RED);
 }

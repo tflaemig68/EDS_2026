@@ -35,7 +35,7 @@
  ******************************************************************************
  */
 
-#define SW_Version "Bala-V3.43"
+#define SW_Version "Bala-V3.62"
 
 // V3.17: Balancer 2026 Rev. 1.1, X nach vorn. Hebelarme ab Radachse,
 // Y ab Boden. Achshoehe 55 mm und Raddurchmesser laut Tabelle 110 mm.
@@ -159,7 +159,7 @@ static inline bool IsDistanceMode(TaskModus mode)
  * @note  	Must match the number of entries in ParamIdx, defaultParam[],
  *        	ParamTitle[] and ParamScale[].
  */
-#define PARAM_COUNT  25
+#define PARAM_COUNT  26
 
 /**
  * @brief   Index for Balancer_t ParamValue[].
@@ -197,7 +197,8 @@ typedef enum {
     a_vKD,          //!< PID_velo derivative gain
     a_vMax,         //!< Velocity clamp [mm/s]
     a_pitchAccel,          //!< Wheel acceleration per radian [mm/s^2/rad]
-    a_pClamp        //!< Pitch limit for wheel acceleration [rad]
+    a_pClamp,       //!< Pitch limit for wheel acceleration [rad]
+    a_learnHyst     //!< V3.53: Umkehrschwelle nur in defaultParam
 } ParamIdx;
 
 /* ============================================================================
@@ -211,22 +212,37 @@ typedef struct Balancer Balancer_t;
 typedef struct {
     int16_t target;
     uint8_t commands;
+    // V3.50: Richtung des letzten bestaetigten Zielwechsels pro Rad.
+    int8_t direction;
+    bool held;
 } WheelDiag_t;
 // V3.40: Eigener RAM-Parametersatz des Standtests, unabhaengig von
 // ParamValue und den gespeicherten Abstandsparametern. V3.41: Kp und Kd editierbar.
 // V3.42: Bereich und Schrittweite gelten auch fuer die TFT-Beschriftung.
-enum { LEARN_KP_MIN=4000, LEARN_KP_MAX=22000, LEARN_KP_STEP=250,
-       LEARN_KP_DEFAULT=6000,
-       LEARN_KD_MIN=800, LEARN_KD_MAX=1800, LEARN_KD_STEP=50,
-       LEARN_KD_DEFAULT=1400 };
+// V3.48: Einheitliches 25er-Raster ab Kp=50, auch unterhalb von 100.
+// Editor, TFT und Vorpruefung verwenden dieselben Grenzen. Der normale
+// Balancierregler und die Stellgrenzen bleiben unveraendert.
+enum { LEARN_KP_MIN=50, LEARN_KP_MAX=22000, LEARN_KP_STEP=25,
+       LEARN_KP_DEFAULT=125,
+       LEARN_KD_MIN=500, LEARN_KD_MAX=2400, LEARN_KD_STEP=50,
+       LEARN_KD_DEFAULT=650, LEARN_NOTCH_MAX=50, LEARN_NOTCH_STEP=10, LEARN_KV10_MAX=20,
+       // V3.51: H=1 gibt auch einzelne Gegenschritte frei.
+       LEARN_H_MIN=1, LEARN_H_MAX=4, LEARN_FF_DEFAULT=50, LEARN_FF_STEP=5 };
 typedef struct {
     float kp, kd, alpha;
+    uint8_t feedPercent;
+    uint8_t notchPercent; // V3.56: Nur D-Zweig, 0..50 % in 10er-Schritten
+    uint8_t kv10; // V3.55: Zehntel 1/s, 0 deaktiviert die Achsrueckfuehrung.
 } LearnPitchParams;
 #define LEARN_A_MAX 1500.0f // mm/s^2 einschliesslich Vorlaufkorrektur
 #define LEARN_V_MAX 60.0f   // mm/s, maximal 7.8 Schritte in 14 ms
 #define LEARN_LEAD 16       // Mikroschritte relativ zur IC-Position
 #define LEARN_TRACK_S 0.028f // Rueckfuehrzeit: zwei Radtakte
 typedef struct {
+    // V3.59: Istwerte des inneren Kreises vor den gemeinsamen Stellgrenzen.
+    float wheelRef, pitchV, speedA, feedA;
+    float driveShare; // V3.61: 0..1, nur fuer den Fahranteil
+    float balance; // V3.53: integrierter PD-Anteil in mm/s, v ist die Summe
     float dv, correction, rawLead; // Delta v, Korrektur [mm/s], Vorlauf vor Begrenzung [Schritte]
     float a, v, pos, p, d; // mm/s^2, mm/s, Mikroschritte, P/D in mm/s^2
     uint8_t limits;        // Bit 0: a, Bit 1: v, Bit 2: Positionsvorlauf
@@ -322,15 +338,29 @@ struct Balancer {
 	uint32_t DispTaskTick;			//!< Display refresh tick
 	uint32_t DistCtrlTaskTick; 		//!< Outer (distance) control loop tick
 
-    // V3.43: Separater Fahrversuch, im Stand bleibt die Vorsteuerung null.
+    // V3.52: Achsweg positiv zum Objekt. Nur der Fahrtest hat eine
+    // aeussere Kaskade. Sollpitch [rad] wird im 7-ms-Takt gehalten.
     bool learnDrive;
-    float learnVref, learnPrevRef;
+    // V3.59: Wegkorrektur vom letzten Radpaar, Radtempo ohne Kippanteil.
+    float learnPathTrim, learnPitchTrim, learnWheelV;
+    float learnPitchRef;
+    uint32_t learnProfileStart; // MPU-Zeitstempel der Fahrfreigabe
+    bool learnProfileActive;
+    // V3.54: Gegenimpuls nur vor der Freigabe, Weggrenze je IC.
+    bool learnTipActive;
+    uint32_t learnTipStart;
+    int16_t learnTipBase[2];
     LearnPitchParams learnPitch;
-    LearnPitchParams learnDraft; // V3.41: B1 verwirft beide Aenderungen
-    bool learnEditKd;
+    LearnPitchParams learnDraft; // V3.51: B1 verwirft den gesamten Entwurf
+    uint8_t learnField; // Kp, Kd, Kv, Sperre und FF
     bool learnEditing; // Nur vor der Vorpruefung, Motoren aus
     LearnMotion motion; // Nur M_LearnDistCtrl, gemeinsamer Sollweg nach Initialreset
     float driveBias;        //!< Langsamer Abgleich Neigung zu Radbewegung [rad]
+    // V3.57: Geschwindigkeit aus alternierenden IC-Messungen, aktualisiert vor Kv.
+    float learnAxleV;
+    float learnGyroAngle; // Grad, ab erster Motorprobe ohne Acc-Nachfuehrung
+    // V3.56: Gemeinsamer Filterzustand fuer beide Raeder, einmal je MPU-Probe.
+    float notchBand, notchLow, learnNotch, learnEffectiveD;
     float learnGyroD; // Gemeinsamer D-Tiefpass fuer beide Raeder [Grad/s]
     uint8_t learnCatchTicks; // V3.23: begrenzter P-Anteil beim ersten Abfangen
     float axleSpeed, centerSpeed; // V3.21: getrennte Schaetzwerte [mm/s]
@@ -370,6 +400,39 @@ extern const Balancer_t bala;
 void BalancerConfigurePitch(Balancer_t *b);
 void BalancerReturnToMenu(Balancer_t *b);
 void BalancerBeginLearnEdit(Balancer_t *b);
+// V3.52: P-Wegregler [1/s], Geschwindigkeitsregler [Grad/(mm/s)].
+#define LEARN_INNER_K 12.0f // 1/s, Startwert fuer 42-ms-Radfenster
+// V3.62: Nur Rampenzeit (ganze ms) und Spitze (mm/s) fuer das
+// symmetrische Dreieck einstellen. Die Neigungsfreigabe bleibt unabhaengig.
+#define LEARN_TIP_ACCEL_MS     20u
+#define LEARN_TIP_VMAX_MM_S    25.0f
+#define LEARN_TIP_DROP_DEG     5.0f
+#define LEARN_TIP_DURATION_MS  (2u * LEARN_TIP_ACCEL_MS)
+#define LEARN_TIP_PATH_MM      (LEARN_TIP_VMAX_MM_S * LEARN_TIP_ACCEL_MS * 0.001f)
+// 0,5 mm Fangreserve und 250 ms fuer die Bestaetigung nach Impulsende.
+// Der Vorabtest sperrt Impulse oberhalb der bisherigen 5-mm-Grenze.
+#define LEARN_TIP_MAX_MM       (LEARN_TIP_PATH_MM + 0.5f)
+#define LEARN_TIP_TIMEOUT_MS   (LEARN_TIP_DURATION_MS + 250u)
+#if LEARN_TIP_ACCEL_MS < 1
+#error "LEARN_TIP_ACCEL_MS must be positive"
+#endif
+// V3.61: Fahranteil zuruecknehmen, PD zum Abfangen voll verfuegbar lassen.
+#define LEARN_PD_V_MAX 35.0f // mm/s, dynamischer Pitchanteil ohne I-Speicher
+#define LEARN_PATH_K  1.0f
+#define LEARN_SPEED_K 0.05f
+#define LEARN_PITCH_DEG 0.5f
+#define LEARN_PATH_LIMIT(b) ((b)->learnDrive ? 35.0f : 20.0f)
+// V3.60: Nur Lernfahrt. Sollpitch und allgemeiner Sturzschutz bleiben separat.
+#define LEARN_DRIVE_LIMIT_DEG 5.0f
+#define LEARN_DRIVE_READY_DEG 2.0f
+#define LEARN_DRIVE_SIGMA_DEG 0.50f
+#define LEARN_DRIVE_SWING_DEG 3.60f
+#define LEARN_PROFILE_MS 1500u
+#define LEARN_PROFILE_SPEED 25.0f
+float LearnTipSpeed(uint32_t elapsed);
+float LearnProfile(uint32_t elapsed, float *path);
+float LearnSpeedTarget(float vProfile, float pathError);
+float LearnPitchTarget(float speedError);
 bool BalancerCheckDriveSigns(const Balancer_t *b, TaskModus mode);
 
 

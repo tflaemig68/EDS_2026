@@ -93,6 +93,8 @@ struct Stepper {
 
 
 bool StepperInit(Stepper_t* stepper, I2C_TypeDef* i2cBus, uint8_t i2cAddress, uint8_t iRun, uint8_t iHold, uint8_t vMin, uint8_t vMax, uint8_t stepMode, uint8_t rotationDirection, uint8_t acceleration, uint16_t securePosition);
+// Separate Vmax-Indizes nach IC-Erkennung, vor dem ersten SetMotorParam.
+bool StepperInitByIC(Stepper_t* stepper, I2C_TypeDef* i2cBus, uint8_t i2cAddress, uint8_t iRun, uint8_t iHold, uint8_t vMin, uint8_t vMaxAmis, uint8_t vMaxTmc, uint8_t stepMode, uint8_t rotationDirection, uint8_t acceleration, uint16_t securePosition);
 // TMC222: NULL bei fehlerfreiem Status, sonst Diagnose fuer die Anzeige.
 const char *StepperTmcFault(Stepper_t *motor);
 bool StepperSetPos(Stepper_t* stepper, int16_t value);

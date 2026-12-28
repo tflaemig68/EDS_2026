@@ -79,7 +79,10 @@ static volatile uint32_t measurementMs;
 // Reihenfolge: iRun, iHold (auch nach Wiedereinschalten), vMin, vMax, Beschleunigung
 // V3.25: Vmin-Index fuer TMC222 und AMIS30624 von 2 auf 1 senken,
 // damit die Motoren bei kurzen Stellwegen langsamer anlaufen.
-// Vmax-Index 5 und Beschleunigungsindex 4 bleiben unveraendert.
+// V3.44: Nur TMC222 von Vmax-Index 5 auf 0 setzen. Bei Vmin-Index 1
+// sinkt die Startgeschwindigkeit (Vmax/32) von ca. 12,3 auf 5,3 mm/s.
+// AMIS30624 bleibt bei Vmax 5, beide behalten Beschleunigungsindex 4.
+static const uint8_t tmcVmaxIndex = 0;
 static const uint8_t StepPaValue[StepPaCount] = {15, 7, 1, 5, 4};
 static const uint8_t stepMode   = 3;	//!< 1/16 microstepping
 static const bool    stepRotDir = true;	//!< right motor: forward (left motor uses !stepRotDir)
@@ -151,8 +154,8 @@ static int CheckAndInitI2cSlaves(uint8_t *DevMask,
             uint8_t bit = left ? DevStepL : DevStepR;
             *DevMask &= (uint8_t)~bit;
             motor->icType = stepper.icType;
-            bool ready = bus && StepperInit(motor, bus, left ? i2cAddr_motL : i2cAddr_motR,
-                            StepPaValue[0], StepPaValue[1], StepPaValue[2], StepPaValue[3],
+            bool ready = bus && StepperInitByIC(motor, bus, left ? i2cAddr_motL : i2cAddr_motR,
+                            StepPaValue[0], StepPaValue[1], StepPaValue[2], StepPaValue[3], tmcVmaxIndex,
                             stepMode, left ? !stepRotDir : stepRotDir, StepPaValue[4], 0);
             if (ready)
             {
@@ -202,7 +205,6 @@ static const struct {
     TaskModus mode;
     char *label;
     uint8_t required;
-    bool driveTrial;
 } modes[] = {
 	{ M_DispMpuData,     "TOF-MPU-Werte",     DevMPU1 | DevTOF1 },
 	{ M_DispTofData,     "TOF-MPU-Grafik",    DevTOF1 },
@@ -210,9 +212,7 @@ static const struct {
     { M_Bala,            "M_Bala",            BALANCE_DEVICES },
     { M_FollowRoute,     "M_followRoute",     BALANCE_DEVICES },
     { M_DistCtrl,        "M_DistCtrl",        BALANCE_DEVICES | DevTOF1 },
-    // V3.43: Gleicher PD-Editor, nur der zweite Eintrag erlaubt ein Fahrprofil.
-    { M_LearnDistCtrl, "Learn Stand 10s", BALANCE_DEVICES | DevTOF1, false },
-    { M_LearnDistCtrl, "Learn Fahrt +/-5", BALANCE_DEVICES | DevTOF1, true }
+    { M_LearnDistCtrl, "Learn ...", BALANCE_DEVICES | DevTOF1 }
 };
 
 #define MODE_COUNT (sizeof modes / sizeof modes[0])
@@ -229,7 +229,7 @@ static bool ModeAvailable(TaskModus mode, uint8_t devices)
 }
 
 // SmallFont: 8 x 12 Pixel. Kopf- und Fusszeile gehoeren updateDisplay().
-// V3.37: Acht Zeilen passen zwischen die Statuszeilen, dann ohne Hinweis.
+// V3.50: Die Lernfunktionen teilen sich einen Eintrag mit Untermenue.
 enum { MENU_FIRST_Y = 13, MENU_ROW_HEIGHT = 12,
        MENU_HINT_Y = DISPLAY_FOOTER_Y - 13 };
 _Static_assert(MENU_FIRST_Y + MODE_COUNT * MENU_ROW_HEIGHT <= DISPLAY_FOOTER_Y,
@@ -290,7 +290,6 @@ static TaskModus SelectMode(uint8_t devices)
     setRotaryPosition(0);
     tftSetColor(tft_GREEN, tft_BLACK);
     TaskModus mode = modes[available[selected]].mode;
-    BALA.learnDrive=modes[available[selected]].driveTrial;
     if (mode == M_FollowRoute) return mode; // Bildschirmaufbau in BalancerDispRoute
     if (mode == M_DispMpuData)
     {
@@ -318,6 +317,11 @@ typedef struct {
     float angle, rate, angleM2, rateM2, firstHalf, sigma;
 } GyroWindow;
 static GyroWindow gyroWindow;
+// V3.54: Nur im RAM. Nach Reset zuerst einen neuen InitTest verlangen.
+static float learnBiasRef;
+static bool learnBiasValid;
+static unsigned learnBiasRejects;
+static float rejectedBias, rejectedSigma;
 
 static bool CalibrateGyro(MPU6050_t *imu, float angle, uint32_t now)
 {
@@ -351,6 +355,14 @@ static bool CalibrateGyro(MPU6050_t *imu, float angle, uint32_t now)
                  fabsf(w->rate) <= 8 && w->sigma <= 1.6f &&
                  w->angleM2 <= 0.60f * 0.60f * w->count &&
                  fabsf(w->firstHalf - w->angle) <= 0.25f;
+    // Bewegte Fenster verwerfen, bevor der MPU-Offset geaendert wird.
+    if (manual && (w->sigma>0.25f ||
+        (learnBiasValid && fabsf(w->rate-learnBiasRef)>0.30f))) {
+        ++learnBiasRejects;
+        rejectedBias=w->rate;
+        rejectedSigma=w->sigma;
+        valid=false;
+    }
     if (!valid) { *w = (GyroWindow){0}; return false; }
     imu->gyroOffset = w->rate;
     imu->gyroCalibrated = 1;
@@ -650,10 +662,18 @@ int main(void)
             // B1 am Ergebnisbildschirm sendet die letzte Messung erneut.
             // Bei Abbruch zuerst Motoren stoppen, dann Teilfahrt ausgeben.
             if (learn.resultPending)
-                LearnExport(&BALA);
+                LearnSendResult(&BALA);
+            else if (BALA.TaskMode==M_LearnDistCtrl && BALA.learnEditing && learnReplay)
+            {
+                // V3.52: B1 im wieder geoeffneten Editor verwirft den
+                // Entwurf und bietet im Lernmenue den letzten USB-Block an.
+                BALA.learnEditing=false;
+                tftFillScreen(tft_BLACK);
+                LearnMenuOpen();
+            }
             else if (BALA.TaskMode != M_CheckI2cSlaves)
             {
-                if (BALA.TaskMode == M_LearnDistCtrl && !BALA.learnEditing)
+                if (BALA.TaskMode == M_LearnDistCtrl && !learnMenuOpen && !BALA.learnEditing)
                     LearnFinish(&BALA, "Abbruch B1");
                 else
                     BalancerReturnToMenu(&BALA);
@@ -698,8 +718,7 @@ int main(void)
 
                 case M_CheckI2cSlaves:
                 {
-                    // LearnFinish hat die Motoren bereits angehalten. Das Ergebnis
-                    // ohne Zeitlimit stehen lassen und den Tastendruck verbrauchen.
+                    // V3.52: Nur ein Sendefehler braucht B1 oder Drehknopf.
                     if (learn.resultPending)
                     {
                         if (getRotaryPushButton() != 1) break;
@@ -743,9 +762,7 @@ int main(void)
                     // V3.18: Vorpruefung und Abstandsvorschau vor automatischer Freigabe.
                     if (BALA.TaskMode == M_LearnDistCtrl)
                     {
-                        // V3.40: Auswahl vor der Zeitmessung, B1 verwirft
-                        // den Entwurf ohne einen leeren Versuch zu exportieren.
-                        BalancerBeginLearnEdit(&BALA);
+                        LearnMenuOpen();
                         break;
                     }
                     if (BALA.TaskMode == M_FollowRoute)
@@ -839,6 +856,7 @@ int main(void)
                     break;
                 }
                 case M_LearnDistCtrl:
+                    if (learnMenuOpen) { LearnMenuTick(&BALA); break; }
                     if (BALA.learnEditing)
                     {
                         bala.paramEdit(&BALA);
@@ -849,7 +867,8 @@ int main(void)
                         }
                         break;
                     }
-                    LearnTick(&BALA);
+                    if (initTestOnly) InitTest(&BALA);
+                    else LearnTick(&BALA);
                     break;
                 case M_DistCtrl:
                 {

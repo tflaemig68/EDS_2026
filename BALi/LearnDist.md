@@ -4,10 +4,406 @@
 2. `LearnDist.cmd` doppelt anklicken. Das Fenster zeigt den erkannten ST-LINK-Port an. Bei mehreren Boards im Ordner BALi beispielsweise `.\LearnDist.cmd -Port COM11` starten.
 3. Das Fahrzeug sichern, ein festes Ziel ausrichten und M_LearnDistCtrl starten. Während der Fahrt bricht B1 die Messung ab. Das Fahrzeug sendet auch bei Abbruch die bis dahin erfassten Werte.
 4. Nach dem Motorstopp die Übertragung abwarten. Die Meldung im PC-Fenster bestätigt das Speichern. Mit **Strg+V** die Kurzdiagnose in den Chat einfügen. Für die komplette Zeitreihe zusätzlich die CSV-Datei anhängen.
-5. Bei einer Unterbrechung von zehn Sekunden zeigt das Skript den letzten Abschnitt und die empfangene Zeilenzahl an. Das Fenster offen lassen und am Ergebnisbildschirm **B1** drücken. Der neue Empfang ersetzt den unvollständigen Block. Mit Strg+C lässt sich das Warten beenden.
-6. Die CMD wartet nach dem Speichern auf die nächste Messung. **B1** am Ergebnisbildschirm sendet die letzte Messung erneut. Der Drehknopf führt zurück ins Menü. **Q** im Konsolenfenster beendet die Aufzeichnung.
+5. Bei einer Unterbrechung das Fenster offen lassen und die Messung erneut senden. Ab V3.52 im Lernmenue **USB erneut** waehlen. Am Ergebnisbildschirm sendet **B1** erneut.
+6. Die CMD wartet nach dem Speichern auf die naechste Messung. **Q** im Konsolenfenster beendet die Aufzeichnung.
 
 Die Daten liegen unter `BALi\Messdaten\LearnDist_Datum_Uhrzeit_Millisekunden`. Die TXT-Datei enthält Diagnose und Parametersätze, die CSV-Datei enthält die Zeitreihe mit Semikolon und Dezimalkomma. Die Versuchsnummer verbindet beide Dateien. Die automatische Zwischenablage lässt sich mit `-NoClipboard` abschalten.
+
+## V3.62 im Lernmodus
+
+In BALO/Inc/balancer_t.h bestimmen LEARN_TIP_ACCEL_MS (180 ms) und
+LEARN_TIP_VMAX_MM_S (15 mm/s) den symmetrischen Kippimpuls. Gesamtdauer
+und Sollweg ergeben sich aus doppelter Rampenzeit und Spitze mal Rampenzeit
+in Sekunden. Der Fangregler bleibt aktiv. Bei bestaetigter Neigung endet
+der Impuls vorzeitig. LEARN_TIP_DROP_DEG bleibt separat auf 3 Grad.
+
+Die Weggrenze je Rad ist Sollweg plus 0,5 mm, auf ganze Mikroschritte
+abgerundet. Ueber 5 mm rechnerischer Grenze sperrt der Vorabtest die Fahrt.
+Die Bestaetigungsfrist endet 250 ms nach dem geplanten Impulsende.
+PowerShell liest die Impulsparameter aus dem Protokoll und prueft
+Dreiecksflaeche, Grenzen und Geschwindigkeitsverlauf.
+
+## V3.61 im Lernmodus
+
+Kp 125 und Kd 650 bleiben die editierbaren Startwerte. Fuer **Fahrt**
+den Aufbau gegen Umfallen sichern. Der dreieckige Vorlaufimpuls hat
+12 mm/s Spitze, 250 ms Dauer und damit nominal 1,5 mm Weg. Der Fangregler
+bleibt aktiv. Die Wegwache erlaubt hoechstens 2 mm Vorlauf je Rad ab
+Impulsbeginn. Zwei aufeinanderfolgende Proben mit mindestens 0,8 Grad
+Rueckwaertsbewegung ab Impulsbeginn, Pitch <= -0,30 Grad und Gyro D
+<= -0,50 Grad/s erlauben den vorzeitigen Wechsel zur Rueckfahrt.
+TOF-Freigabe, 500-ms-Frist und 5-Grad-Grenze bleiben aktiv.
+
+Die Rueckwaertsvorgabe einschliesslich Wegkorrektur sinkt zwischen
++0,5 und +1,5 Grad Istpitch linear von 100 auf 0 Prozent. Die gleiche
+Freigabe skaliert Beschleunigungsvorsteuerung und Sollpitch. Positive
+Rueckstellbewegungen und die PD-Korrektur bis +/-35 mm/s bleiben
+verfuegbar. Das zeitliche Sollprofil laeuft weiter, auch bei Sperre.
+
+Die CSV zeigt Fahranteil_pct, VBasisRoh_mm_s vor Drosselung,
+VReduktion_mm_s als Betrag der entfallenen Rueckwaertsvorgabe und
+PDReserve_mm_s als verbleibenden Abstand zur Betragsgrenze. VFF ist die
+gewichtete Profilreferenz. AFF ist die tatsaechliche Vorsteuerung vor
+den Stellgrenzen. WegFF ist bei variabler Freigabe kein Integral des
+Beschleunigungsanteils. Fuer die Fahrwirkung Achsweg und TOF vergleichen.
+
+VKippGyro_mm_s = 55 mm mal gefilterte Gyro-Rate vor der Sperre in rad/s.
+VAchseGyro_mm_s addiert diesen Anteil zum gemittelten IC-Radtempo.
+Die beiden Signale haben unterschiedliches Messalter. Diese Schaetzung
+dient nur der Diagnose und beeinflusst den Regler nicht.
+
+## V3.60 im Lernmodus
+
+Nur **Fahrt** hat neue Winkelgrenzen. Abfangen erfordert 250 ms innerhalb
+von +/-5 Grad. Im 1,5-s-Fenster vor dem Kippimpuls gelten maximal 5 Grad
+Spitze, 2 Grad absoluter Mittelwert und 0,50 Grad Standardabweichung.
+Beim Start des Impulses gilt auch fuer den Einzelwert +/-2 Grad.
+Die Freigabe erfordert weiterhin zwei Proben mit echter Rueckwaertsneigung.
+
+Vom Kippimpuls bis zum Ende des Nachlaufs prueft die Firmware vor jedem
+Motorbefehl +/-5 Grad. Ein Stopp erscheint als Kippwinkel oder Fahrt Winkel
+mit Zeitpunkt und ausloesendem Pitch in der TXT-Datei. Die Pendelgrenze
+im Fahrtest ist 3,60 Grad Standardabweichung. Die allgemeine Sturzgrenze,
+Weg-, TOF- und Taktwachen, der Standtest und die Regler bleiben unveraendert.
+Die erweiterten Grenzen sind Versuchsparameter und kein Stabilitaetsnachweis.
+
+## V3.59 im Lernmodus
+
+**Stand** und die Einleitung der Rueckfahrt verwenden weiterhin den
+bisherigen Fangregler mit Kv. Erst im ersten Motortakt nach bestaetigter
+Neigung startet der Radregler. Er bleibt bis zum Ende des Nachlaufs aktiv.
+Winkel-, Weg-, Takt- und Vorlaufgrenzen bleiben erhalten.
+
+* Alle 49 ms liefert der Achsweg die Wegkorrektur. Die Abweichung der
+  adaptiv gemittelten Achsgeschwindigkeit bestimmt den Pitch-Trim.
+* Alle 7 ms kommt aProfil/9810 in rad hinzu. Die Summe ist auf +/-0,5 Grad
+  begrenzt. Die Anfahr- und Bremsrampe liefern etwa -0,292 und +0,292 Grad.
+* Die Basisgeschwindigkeit ist Profil plus Wegkorrektur, maximal +/-25 mm/s.
+  Die Pitchkorrektur (P+D)/12 ist auf +/-8 mm/s begrenzt und wird zur
+  Basis addiert. Es gibt keinen gesonderten Pitch-Integrator waehrend der Fahrt.
+* Das mittlere Radtempo stammt aus interpolierten IC-Positionen ohne
+  Kippweg ueber sechs Intervalle (nominal 42 ms, Messalter ca. 28 ms).
+  Schlupf und Schrittverluste sind damit nicht direkt messbar.
+* ARad = 12/s mal (VRadSoll - VRadIst). AFF ist die Profilbeschleunigung
+  mal FF/100. Beide zusammen bestimmen die Beschleunigung vor den
+  Stellgrenzen. **FF 0 % laesst den Fahrbefehl aktiv.** Fuer einen Test
+  ohne Fahrprofil den Menuepunkt Stand waehlen.
+
+Das erweiterte Format 29 kennzeichnet aktive Takte mit Radkreis=1.
+Die CSV trennt Basis, VPD, Rad-Soll und Rad-Ist, Regelfehler, ARad, AFF
+und PitchFF. PD_begrenzt wird aus gerundeten Messwerten rekonstruiert.
+Die Zusammenfassung vergleicht pro Phase Mittelwerte, RMS-Fehler und
+begrenzte Takte. Verzug_ms gilt fuer den adaptiven Achsschaetzer.
+VBalance bleibt die Differenz aus Gesamtvorgabe, nominaler FF und
+Kippimpuls. Darin stecken auch das Starttempo und der Radregler.
+WegP und WegD sind rechnerische Teilintegrale mit anteiliger Begrenzung,
+keine getrennt gemessenen Wege. Fuer den realen Fahrweg Achse und TOF
+an einem festen Ziel vergleichen.
+
+## V3.58 im Lernmodus
+
+Nur bei **Fahrt** gelten erweiterte Winkelgrenzen. Die Einleitung erlaubt
+jetzt -1 bis +1 Grad (vorher -1 bis +0,6). Von 300 bis unter 500 ms
+nach Freigabe endet die Anfahrt bei mehr als 2 Grad in beiden Richtungen
+(vorher 1 Grad). Freigabewinkel, 500-ms-Frist, Weggrenzen, Pendelwache
+und Sturzschutz bleiben unveraendert. Die Grenzen sind Versuchswerte.
+Fahrzeug gegen Umfallen sichern und B1 zum Abbruch bereithalten.
+
+Die TXT-Datei nennt beide Grenzen und bei Winkelstopp die ausloesende
+MPU-Probe. Sie kann nach dem letzten protokollierten Motorbefehl liegen.
+PowerShell trennt FF-Einstellung, Freigabe und den Geschwindigkeitsbefehl
+aus FF und Balance. Bei ausbleibender Freigabe wird kein FF-Weg erzeugt.
+VGesamt_mm_s ist die integrierte Vorgabe vor Rundung und Hysterese.
+Radweg_mm und Kippweg_mm sind am gemeinsamen Radpaar ab erster Messung
+definiert. Fuer den Vergleich mit Istweg_mm beide auf Kippstart beziehen.
+
+## V3.57 im Lernmodus
+
+Der neue Geschwindigkeitsschaetzer ersetzt den bisherigen 49-ms-Beobachter
+und die zusaetzliche 150-ms-Glaettung der Kaskade. Der Regler verwendet
+den aktuellen Wert fuer Kv alle 7 ms und fuer die Fahrkaskade alle 49 ms.
+Die gemeinsame Radmessung und TOF bleiben fuer Wegwache und Vergleich
+unveraendert. Keine zusaetzlichen I2C-Zugriffe. Beim ersten Vergleich
+Kp 125, Kd 650, Kv 1,0 und H 2 verwenden. Die Sperre startet weiterhin
+bei 0 %. Fuer den Vergleich mit dem ruhigen V3.56-Lauf 50 % einstellen.
+
+* Pro Takt kommt ein Radwert, je Seite alle 14 ms. Bei L-R-L wird L
+  linear auf den Zeitstempel von R interpoliert, bei R-L-R umgekehrt.
+  Die Rechnung benutzt reale Zeitdifferenzen. Zum Mittel der Radwege
+  kommt 55 mm mal Istpitch in Radiant zum selben Zeitpunkt.
+* Ab dem vierten Takt stehen zwei aufeinanderfolgende Achspositionen
+  zur Verfuegung. Vorher ist v null. Die gleitenden Mittelwerte der
+  Geschwindigkeit verwenden Wegdifferenz durch Zeitspanne der letzten
+  6 bzw. 28 Intervalle, beim Start entsprechend weniger.
+* Das Maximum aus Betrag der kurzen Geschwindigkeit und Betrag der
+  Differenz beider Schaetzungen bestimmt die Mischung. Bis 3 mm/s gilt
+  das lange Fenster, ab 7 mm/s das kurze, dazwischen linear. Die Grenze
+  bleibt +/-60 mm/s. Bei 7 ms Takt betraegt das mittlere Messalter
+  einschliesslich Interpolation 105 bzw. 28 ms. Es ist kein gemessener
+  Phasenverzug des Gesamtsystems.
+* VBeobachter_mm_s protokolliert jetzt den im selben Takt verwendeten
+  Firmwarewert. VAchse_mm_s bleibt die 49-ms-Vergleichsmessung.
+  Vkurz_mm_s, Vlang_mm_s, AnteilKurz_pct und Verzug_ms werden in
+  PowerShell aus den Zeitstempeln, IC-Positionen und gerundeten
+  Pitchwerten rekonstruiert. Die TXT-Datei nennt Effektivwert,
+  Gewichtung und Messalter je Phase.
+* 110 mm Raddurchmesser und 3200 Mikroschritte ergeben 0,10799 mm
+  je Schritt. Ein Schritt entspricht ueber 7/14/42/196 ms jeweils
+  15,43/7,71/2,57/0,55 mm/s. Die Interpolation verbessert die zeitliche
+  Zuordnung. Sie liefert keine unabhaengige Subschrittmessung.
+
+## V3.56 im Lernmodus
+
+Nach InitTest zuerst **Stand** mit Kp 125, Kd 650, Kv 1,0 1/s und
+**2.35Hz 0 %** bestaetigen. H = 2 bleibt fest. Danach nur den Anteil
+der Bandsperre variieren, zunaechst 10 und 20 %. Drehknopf in
+10-%-Schritten bis 50 %. Bei Fahrt folgt noch FF. B1 verwirft den
+Entwurf. Bestaetigte Werte bleiben bis zum Neustart im RAM. Fahrzeug
+gegen Umfallen sichern und bei zunehmendem Pendeln mit B1 stoppen.
+
+Die Bandsperre mit f0 = 2,35 Hz und Q = 3 folgt auf den D-Tiefpass.
+Der Mischanteil gibt an, wie viel des Tiefpasssignals durch das
+Sperrsignal ersetzt wird. 0 % ergibt die unveraenderte D-Drehrate.
+50 % ergibt bei einem eingeschwungenen Sinus mit 2,35 Hz die halbe
+Amplitude. Der Filterzustand startet bei jeder Motorfreigabe bei null.
+Die Pitchintegration, die Kippfreigabe und der Sturzschutz bleiben
+unveraendert. Die Kippfreigabe verwendet weiterhin den D-Tiefpass.
+
+Die CSV protokolliert die offsetkorrigierte Drehrate, GyroZ_D_Grad_s
+nach Tiefpass, GyroZ_Notch_Grad_s nach Bandsperre und GyroZ_Eff_Grad_s
+als wirksamen Eingang des D-Anteils. Alle Werte haben die Einheit Grad/s.
+Der D-Weg wird aus dem wirksamen Signal berechnet.
+
+Die TXT-Auswertung vergleicht ab 500 ms bis zum Ende der Standphase
+die Effektivwerte und die gemessenen Amplitudenverhaeltnisse und
+Phasen gegen den Tiefpass. Positiver Winkel bedeutet Nachlauf.
+Nur ausreichend angeregte Frequenzen werden ausgegeben. Ein einzelner
+Versuch zeigt keinen vollstaendigen Frequenzgang des Fahrzeugs.
+Parametervergleich.csv trennt die Sperranteile und enthaelt zusaetzlich
+das Wachstum Lambda1bis6 in 1/s mit R2_1bis6 aus zehn Halbsekundenfenstern
+der Standphase, RMS_D_Eff in Grad/s und RMS_Reduktion_pct gegen Tiefpass.
+Bei Abbruch vor 6 s oder zu kleinen Signalen fehlen die Wachstumswerte.
+
+## V3.55 im Lernmodus
+
+Nach InitTest zuerst **Stand** mit Kp 200, Kd 500 und Kv 0,0 1/s
+messen. H = 2 in defaultParam sperrt einen einzelnen Gegenschritt.
+Kv ist im Stand und bei Fahrt nach Kd von 0,0 bis 2,0 1/s in Schritten
+von 0,1 einstellbar. Bei Fahrt folgt danach FF. Kv wirkt ab dem ersten
+verwertbaren Geschwindigkeitswert auch in der Einleitung und Fahrt.
+Der Wert bleibt bis zum Neustart im RAM. Bei Vergleichen nur Kv aendern.
+Fahrzeug gegen Umfallen sichern, B1 fuer den Abbruch bereithalten.
+
+* Pitch_Grad bleibt der Regelwinkel mit Gyrogewicht 0,995 bei 7 ms.
+  PitchGyro_Grad startet mit dem ersten Regelwinkel und integriert dann
+  nur den offsetkorrigierten Gyro mit dem gemessenen dt. Aufzeichnung
+  auf +/-32,767 Grad begrenzt. PitchAcc_Grad ist der Acc-Winkel nach
+  Abzug des Montageoffsets. Beide Parallelwinkel dienen der Diagnose.
+* Alle 49 ms liefert ein Radpaar den mittleren Radweg ab erster Messung.
+  Kippweg_mm = 55 mm mal Aenderung des Regelwinkels in Radiant.
+  WegAchse_mm = Radweg_mm + Kippweg_mm. Die IC-Zaehler erfassen keinen
+  Schlupf. Der Kippimpuls WegKipp_mm ist ein separater Befehlsanteil.
+* Der Alpha-Beta-Beobachter sagt die Position mit konstanter Geschwindigkeit
+  voraus und korrigiert sie mit 0,65 mal Positionsfehler. Die Geschwindigkeit
+  erhaelt 0,20 mal Fehler durch Messintervall, begrenzt auf +/-60 mm/s.
+  VBeobachter_mm_s zeigt den beim Motorbefehl verwendeten Wert, der nach
+  dem Radpaar im naechsten Takt aktualisiert ist. AKv_mm_s2 = -Kv mal
+  VBeobachter_mm_s. WegKv_mm integriert diesen Anteil ab Kippstart.
+  Kv_1_s ist unabhaengig vom bisherigen Kv1000 der Fahrkaskade.
+* PowerShell vergleicht die vier Signale Gyro-Pitch, Acc-Pitch, Radweg und
+  Achsweg an gemeinsamen Radpaaren ab 500 ms bis Ende Stand bzw. vor
+  Kippstart. Nach linearem Trendabzug werden die Maxima von 1 bis unter
+  5 Hz, Pearson-r und Phasen am Gyro-Maximum ausgewiesen. Positive Phase
+  bedeutet Nachlauf des zweiten Signals. Kurze Fenster und kleine Amplituden
+  liefern keine belastbare Phase. Ein Zusammenhang beweist keine Ursache.
+  Parametervergleich.csv trennt die Versuche auch nach Kv.
+
+## V3.54 im Lernmodus
+
+Nach dem Einschalten einmal **InitTest**, danach **Fahrt -25mm** mit
+Kp 200, Kd 600, H 1 und zunaechst FF 50 %. Festes Objekt horizontal
+75 bis 80 mm vor dem Sensor. Fahrzeug gegen Umfallen sichern, Raum
+fuer beide Fahrtrichtungen lassen und B1 zum Abbruch bereithalten.
+Beim Gyroabgleich ruhig halten. Weder bei der Einleitung noch beim
+Fahren von Hand nachhelfen.
+
+* Der Abgleich verlangt maximal 0,25 Grad/s Streuung und ab der zweiten
+  Referenz maximal 0,30 Grad/s Abweichung vom letzten gueltigen Offset.
+  Nach 10 s ohne ruhiges Fenster bleiben die Motoren aus. Die Referenz
+  gilt bis zum Reset. Das Protokoll nennt verworfene Fenster.
+* Nach 3 bis 5,8 s ruhigem Stand startet bei maximal 0,25 Grad und
+  2 mm/s ein einzelner Dreieckimpuls von 150 ms mit Spitze +10 mm/s.
+  Die volle Sollflaeche ist +0,75 mm. Maximal neun Mikroschritte je Rad
+  relativ zum Startzaehler sind erlaubt. Das ist eine Befehlsgrenze.
+* Zwei MPU-Proben hintereinander muessen Pitch <= -0,30 Grad, Aenderung
+  <= -0,20 Grad und gefilterten Gyro <= -0,50 Grad/s zeigen. Mit
+  aktuellem TOF endet der Impuls sofort. Ohne Nachweis nach 500 ms
+  stoppt der Versuch. Kein automatischer zweiter Impuls.
+* Erst dann startet die Rampe der V3.53. Ab -15 bis -25 mm/s gilt
+  in der Beschleunigungsphase ein zusaetzliches Pitchlimit von 1 Grad.
+  Ziel -25 mm bezogen auf die Achse **vor** der Einleitung. Die alte
+  Driftgrenze gilt weiterhin. Bei zu wenig Rueckweg und maximal 1 mm
+  Vorwaertsweg im Fenster lautet die Meldung **Kein Fortschritt**.
+
+PowerShell trennt Einleitung, Anfahren, Konstantfahrt, Bremsen und
+Nachlauf. WegGesamt = WegKipp + WegFF + WegBalance. WegP und WegD
+sind ab Impulsbeginn aus Pitchfehler und gefiltertem Gyro mit dem
+gemessenen dt doppelt integrierte Modellanteile. WegRest enthaelt
+Anfangsgeschwindigkeit, Stellbegrenzungen und Rundung. Der
+Kompensationsgrad bezieht sich nur auf die Zeit ab Fahrfreigabe.
+Die letzte 7-ms-Probe und das letzte gueltige 49-ms-Radpaar koennen
+verschiedene Zeitstempel haben. Der TOF-Weg nutzt gemittelte Werte.
+
+## V3.53 im Lernmodus
+
+Nach InitTest im Lernmenue **Fahrt -25mm** auswaehlen. Fahrzeug gegen
+Umfallen sichern, hinter dem Fahrzeug Platz lassen und B1 zum Abbruch
+bereithalten. Kp 200, Kd 600 und FF 50 % bestaetigen. Fuer den Standtest
+werden nur Kp und Kd abgefragt. H = 1 steht als a_learnHyst in
+defaultParam in BALO/Src/balancer_t.c. Die automatische Rueckkehr zum
+Parametereditor und die Wiederholung ueber USB bleiben wie in V3.52.
+
+FF steuert 0 bis 100 % der Profilgeschwindigkeit in 5-%-Schritten direkt
+auf die Radgeschwindigkeit auf. Die bestaetigte Einstellung gilt bis zum
+Neustart. Bei FF 0 bleibt der aeussere Regler aktiv. Das Ziel bleibt bei
+allen Einstellungen -25 mm. Bei 50 % betraegt der direkte Anteil maximal
+-12,5 mm/s. Die Geschwindigkeit des Fahrzeugs kann davon abweichen.
+
+Horizontalen Abstand ab Sensor auf 75 bis 80 mm einstellen. Nach 3 bis
+5,8 s Stabilisieren folgen je 0,5 s Anfahren, Konstantfahrt und Bremsen
+mit 25 mm/s Spitzengeschwindigkeit und 50 mm/s^2 Rampensteigung. Der
+Nachlauf dauert 3,5 s. Das ergibt 8 bis 10,8 s ab Motorfreigabe.
+Die Driftpruefung vergleicht den gemessenen Achsweg mit dem geplanten
+Weg im selben 1,5-s-Fenster. Bei fehlender Bewegung kann sie auch bei
+kleinem FF den Versuch vorzeitig beenden. Die absolute Weggrenze bleibt
+bei 35 mm ab Motorfreigabe, im Stand bei 20 mm.
+
+Im CSV stehen VFF_mm_s, VBalance_mm_s und VGesamt_mm_s mit ihren ab
+Fahrfreigabe integrierten Wegen. Der Balanceanteil enthaelt auch Eingriffe
+der Stellgrenzen. WegGesamt_mm ist ein berechneter Stellweg. Radweg,
+Achsweg und pitchkorrigierter TOF-Weg dienen zum unabhaengigen Vergleich.
+Die TXT-Auswertung trennt Anfahren, Konstantfahrt, Bremsen und Nachlauf.
+Parametervergleich.csv gruppiert auch nach FF_Prozent.
+
+- Kompensation = -100 * WegBalance / WegFF. Bei 100 % hebt die Korrektur
+  den direkten Anteil auf. Bei FF 0 ist die Kennzahl nicht definiert.
+- Wegwirkungsgrad = 100 * Achsweg / (-25 mm). Bei Abbruch entfaellt die
+  Kennzahl. Negative Werte bedeuten Bewegung in Gegenrichtung.
+
+## V3.52 im Lernmodus
+
+**Fahrt -25mm** faehrt vom festen Ziel weg. Fahrzeug gegen Umfallen
+sichern, Platz hinter dem Fahrzeug lassen und B1 zum Abbruch bereithalten.
+Nach dem Einschalten einmal InitTest durchfuehren. Kp 200, Kd 600 und
+Hyst 1 bestaetigen. Hyst 1 laesst einzelne Gegenschritte zu.
+Die Vorschau zeigt den horizontalen Abstand X ab Sensor. Fuer die Fahrt
+75 bis 80 mm einstellen, fuer Stand 15s bleiben 90 bis 100 mm gueltig.
+Nach zwei Sekunden stabiler Vorschau beginnt das Balancieren. Erst bei
+erneut passendem X und ruhiger Lage nach 3,0 bis 5,8 s startet die Fahrt.
+
+Der Achsweg wird bei dieser Freigabe auf null bezogen. In 1 s auf
+-10 mm/s beschleunigen, 1,5 s halten, in 1 s auf null abbremsen.
+Dann 3,5 s auf -25 mm nachregeln, ohne geplante Rueckkehr zum Start.
+Die Gesamtdauer ab Motorfreigabe liegt bei 10 bis 12,8 s. Die Wegwache
+bezieht sich auf die Motorfreigabe und liegt in Fahrt bei +/-35 mm,
+im Stand bei +/-20 mm. Die TOF-Rohgrenze bleibt 120 mm.
+
+Die experimentellen Startwerte sind Kx = 1/s und Kv = 0,05 Grad je
+mm/s. Die Geschwindigkeit der Achse wird mit 150 ms Zeitkonstante
+gefiltert. Alle 49 ms berechnet die Kaskade aus Sollweg minus Achsweg
+die Korrektur zur Profilgeschwindigkeit und daraus einen Sollpitch bis
++/-0,5 Grad. Der Pitch-PD verwendet ihn ab dem naechsten 7-ms-Takt.
+
+- Sollweg_mm, VSoll_mm_s und Sollpitch_Grad sind die Profilwerte und
+  der im jeweiligen inneren Takt angewandte Sollpitch.
+- Istweg_mm und Wegfehler_mm sind auf die Fahrfreigabe bezogen.
+  WegAchse_mm bleibt der Achsweg ab Beginn des Balancierens.
+- VReg_mm_s, VIstFilter_mm_s und VFehler_mm_s zeigen das begrenzte
+  Geschwindigkeitsziel, den gefilterten Istwert und Soll minus Ist.
+  Leere Felder bedeuten keine neue Messung oder keine aktive Kaskade.
+- TOFAchse_mm ist der horizontale Objektabstand ab Achse. Bei ruhendem
+  Objekt ergibt Anfang minus Ende den Vergleichsweg. Der IC-Zaehler
+  kann Schlupf und Schrittverluste nicht erkennen.
+- Im TXT stehen der Achsweg nach der Rampe und die Endwerte nach dem
+  Nachlauf. Fahrtest beendet bestaetigt nur den zeitlichen Ablauf.
+  Parametervergleich.csv mittelt die Wege abgeschlossener Rueck25-Laeufe.
+
+Nach dem Versand erscheint bei Stand und Fahrt wieder der Kp-Editor des
+gleichen Profils. Das letzte Ergebnis steht unten. Die Motoren bleiben
+aus, bis Kp, Kd und Hyst erneut bestaetigt und die Startpruefungen
+bestanden sind. Nach InitTest erscheint direkt das Lernmenue.
+Der Controller erkennt das Ende der UART-Ausgabe. Nur das PC-Fenster
+bestaetigt das Speichern. Bei Bedarf vor der naechsten Messung mit
+**B1** aus dem wieder geoeffneten Editor ins Lernmenue wechseln und
+**USB erneut** waehlen. Bei lokalem Sendefehler bleibt der Ergebnisbildschirm
+mit B1 zum Wiederholen und Drehknopf zum Verlassen erhalten.
+
+## V3.51 im Lernmodus
+
+Nach jedem Einschalten einmal **Learn ... / InitTest** wie unten beschrieben ausfuehren.
+Dann **Stand 15s** oder **Fahrt +/-5** (10 s) waehlen. Mit dem Drehknopf
+nacheinander Kp, Kd und Hyst einstellen und jeweils mit Druck bestaetigen.
+B1 verwirft den Entwurf. Nach dem dritten Druck beginnt die Vorpruefung.
+Die Werte bleiben bis zum Neustart im RAM. Die Startwerte sind Kp 200,
+Kd 600 (500 bis 2400 in 50er-Schritten) und Hyst 2. Der TMC222 behaelt
+200 mA Haltestrom. Die bestehenden Abbruchbedingungen bleiben aktiv.
+
+Hyst gilt je Rad in Mikroschritten ab dem letzten bestaetigten Ziel.
+H=1 gibt alle Umkehrungen frei. H=2, 3 oder 4 haelt kleinere Gegenschritte
+zurueck. Fuer einen direkten Vergleich bei Kp 200 und Kd 600 zuerst H=2,
+dann H=1, 3 und 4 bei gleicher Startlage jeweils dreimal messen.
+
+Die TXT-Datei enthaelt alle 500 ms die logarithmische Wachstumsrate Lambda
+in 1/s und R2 fuer die letzten 1,5 s. Bei R2 unter 0,80 ist der Trend
+unsicher. Positive Werte zeigen Wachstum, negative Werte Abklingen an.
+Parametervergleich.csv trennt die Hysteresestufen. Die Raten summieren
+beide Raeder pro Sekunde der tatsaechlichen Laufzeit.
+
+- Ziel_pro_s zaehlt Umkehrungen gesendeter Sollpositionen.
+- IC_pro_s zaehlt Umkehrungen der gelesenen Treiberpositionen. Die interne
+  Schrittzaehlung erfasst weder Schrittverluste noch Reifenschlupf.
+- Sperrfolgen_pro_s zaehlt zusammenhaengende Sperren je Rad einmal.
+  Eine spaeter freigegebene Umkehr kann zuvor gesperrt gewesen sein.
+- Sperrtakte_pro_s zaehlt jeden gesperrten Radtakt. Die CSV-Spalten
+  Hysterese und UmkehrGesperrt zeigen Schwelle und Sperrzustand.
+
+## V3.50 im Lernmodus
+
+Nach dem Einschalten im Untermenue **Learn ...** einmal **InitTest** starten. Blau bedeutet ruhig und aufrecht halten, Gelb nach vorn kippen (etwa 12 Grad), Cyan zurueck zur Mitte. Der Test prueft Vorzeichen, Skalierung und Korrelation ohne Fahrbefehl. Ergebnis mit dem Drehknopf quittieren. Nach Neustart, neu gestartetem oder abgebrochenem Test muss InitTest wieder bestanden werden. Bei Aenderung der Sensorbefestigung erneut testen.
+
+Danach **Learn ...** und **Stand 10s** oder **Fahrt +/-5** waehlen. Vor jedem Lauf bleiben der ruhige Gyroabgleich, die Handreferenz, die TOF-Vorschau mit automatischem Start nach zwei Sekunden und die Antriebspruefung aktiv. Kein erneutes Kippen erforderlich. Die Vorpruefung hat keine Motorlaufzeit und wird als Profil InitTest mit eigener MPU-CSV gespeichert.
+
+Das Abfangen verlangt 250 ms innerhalb von +/-2 Grad in den ersten 4,2 s. Die Fahrfreigabe bleibt separat und ist bis 5,8 s moeglich. Der TMC222 nutzt wieder den regulaeren Haltestrom von 200 mA. Bei einer Umkehr wird ein einzelner Gegenschritt gegenueber dem letzten bestaetigten Ziel je Rad unterdrueckt. Zwei oder mehr Gegenschritte werden durchgereicht. Die CSV zeigt die interne Sollposition, das gesendete Ziel und UmkehrGesperrt (1 bei gehaltenem Ziel). Die Zusammenfassung zaehlt gesperrte Takte je Rad.
+
+## V3.49 im Lernmodus
+
+Nach der Motorfreigabe hat das Fahrzeug 3,9 s Zeit, um bei den 49-ms-Pruefungen mindestens 250 ms durchgehend innerhalb von +/-1,25 Grad Pitch zu bleiben. Ein Wert ausserhalb startet die Haltezeit neu. Bleibt die Bedingung unerfuellt, erscheint "Nicht abgefangen". Das Protokoll nennt den Winkel in Hundertstelgrad (125 cdeg).
+
+Anschliessend prueft die Software die Balance separat. Die Fahrfreigabe verlangt weiterhin ein ruhiges Fenster von 1,5 s bis spaetestens 5,5 s nach Motorfreigabe. Fehlt die Freigabe, erscheint "Nicht stabil".
+
+## V3.48 im Lernmodus
+
+Kp ist von 50 bis 22.000 in 25er-Schritten einstellbar. Die Startwerte bleiben Kp = 1.000 und Kd = 1.600. Kleine Kp-Werte sind Versuchswerte. Das Fahrzeug vor dem Start gegen Umfallen sichern.
+
+Bei Learn Fahrt gilt fuer die Freigabe zwischen 3 und 5,5 s ein maximaler Betrag des mittleren Pitch von 0,50 Grad. Das volle Fenster von 1,5 s muss weiterhin eine Streuung bis 0,20 Grad und Spitzen bis 0,65 Grad einhalten. Erst im vier Sekunden langen Fahrprofil wird bei einer Pitch-Standardabweichung ueber 1,00 Grad wegen Pendelns abgebrochen. Im Stand, vor der Fahrt und im Nachlauf gilt weiterhin 0,65 Grad.
+
+Der Versuch endet nach 10 s. Bei spaetem Start koennen die letzten 1,5 s noch Fahranteile enthalten. Fuer den Vergleich reiner Standphasen deshalb die Spalte Fahrphase beachten.
+
+## V3.47 im Lernmodus
+
+Der Lernregler startet mit Kp = 1.000 und Kd = 1.600. Am Drehknopf folgt auf Kp = 100 der Wert 250, danach geht es in 250er-Schritten bis 22.000. Kd reicht von 800 bis 2.400 in 50er-Schritten. Gyrofilter, Motorstrom, Geschwindigkeiten und Schutzgrenzen bleiben wie in V3.46.
+
+Auch bei einem Abbruch betrachtet die Auswertung die letzten 1,5 s. Sie nennt die kleinste und groesste Pitch-Auslenkung mit Zeitstempel, den Spitze-Spitze-Wert sowie das Verhaeltnis der Effektivwerte D/P. Bei P = 0 bleibt der Quotient offen. Die Phase bezieht sich auf die dominante Pitch-Frequenz zwischen 1 und unter 5 Hz. Verglichen werden die beiden Gyrosignale vor und nach dem D-Filter sowie die integrierte Geschwindigkeit und die jeweilige Radzaehlergeschwindigkeit. Positive Zeiten bedeuten Nachlauf. Bei schwachen Signalen oder wenigen Perioden ist der Vergleich eingeschraenkt.
+
+Bei abklingender Schwingung und R2 ab 0,80 ergibt sich die Halbwertszeit der Amplitude aus ln(2) / |Lambda|. In Parametervergleich.csv stehen Halbwert_s, N_Halbwert, DP_Ende und PitchSS_Grad. DP bezieht sich weiterhin auf 500 bis 2.000 ms. Die Phasen je Lauf stehen in der TXT-Datei und der Zwischenablage.
+
+## V3.46 im Lernmodus
+
+Kp startet bei 3000 und ist von 1000 bis 22000 in 250er-Schritten einstellbar. Kd startet bei 1200. Der TMC222 verwendet wie in V3.45 im Lernlauf 400 mA Haltestrom. Die Firmwareversion steht ab V3.46 auch in der Mess-CSV. Der Parametervergleich trennt diese Messungen von V3.45.
+
+PowerShell verwendet die letzten drei vollstaendigen 500-ms-Fenster, auch bei Abbruch. Die Standardabweichung des Pitch je Fenster dient als Mass fuer die Amplitude. Die Steigung der Geraden durch die logarithmierten Streuungen ergibt die Wachstumsrate Lambda in 1/s. Bei positivem Lambda und R2 ab 0,80 wird die Verdopplungszeit ln(2)/Lambda in Sekunden angegeben. Bei weniger als 60 Werten oder unter 0,001 Grad Streuung in einem Fenster entfaellt die Schaetzung.
+
+Die TXT-Datei und die Zwischenablage enthalten die Einzelwerte. Parametervergleich.csv zeigt die Mittelwerte Lambda_1_s und Verdopplung_s mit der jeweils verwendeten Anzahl von Laeufen. Der bisherige lineare Trend in Grad/s bleibt erhalten. Ein Fahrmanoever oder eine stuetzende Hand kann die Streuung veraendern. Deshalb nur unter vergleichbaren Bedingungen interpretieren.
 
 ## V3.43 mit zehn Sekunden Stand oder Fahrt (Protokoll 29)
 
