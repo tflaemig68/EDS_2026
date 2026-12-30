@@ -9,6 +9,484 @@
 
 Die Daten liegen unter `BALi\Messdaten\LearnDist_Datum_Uhrzeit_Millisekunden`. Die TXT-Datei enthält Diagnose und Parametersätze, die CSV-Datei enthält die Zeitreihe mit Semikolon und Dezimalkomma. Die Versuchsnummer verbindet beide Dateien. Die automatische Zwischenablage lässt sich mit `-NoClipboard` abschalten.
 
+## V3.86 - Stand 15 s und automatische Ausrichtung
+
+Nach der Anlauframpe gelten 4 s aktive Zentrierung. Ein gemeinsamer Mikroschritt ist fruehestens nach 98 ms erlaubt, wenn beide ICs ihr Ziel melden und der effektive Gyrowert mindestens 14 ms innerhalb +/-3 Grad/s liegt. Die zweite Seite folgt nach einem Regeltakt. Das Ziel bleibt anschliessend fest. Fuer die Freigabe gelten weiterhin +/-0,20 Grad und 300 ms Ruhe. Die Standprobe dauert inklusive Ausrichtung 15 s, das Abfangfenster endet nach 6,2 s.
+
+Eine Einzelspitze ueber 24 Grad/s sperrt neue Zielschritte und setzt die Spitzenpruefung zurueck. Erst 35 ms ununterbrochen oberhalb der Grenze stoppen die Zentrierung. Die Winkelwache greift weiterhin sofort. Die TXT-Datei nennt die ausloesende MPU-Probe mit Zeitpunkt, Pitch, Gyro roh, offsetkorrigiert und effektiv. Sie zaehlt nicht als Motorbefehl.
+
+PowerShell gruppiert L/R-Schrittpaare. Die Auswertung vergleicht den Gyro-Effektivwert der ersten und letzten drei Proben und mittelt die Zeit bis zur Betragsspitze. Die richtungsnormierte Antwort umfasst 14 Proben ab dem ersten Befehl. Unvollstaendige Fenster werden nicht gemittelt.
+
+Bei der Mechanikserie liefert USART2 ohne DMA auch waehrend der Zentrierung Proben im Regeltakt. M1 startet spaetestens nach 7,9 s. M2 folgt nach 4,8 s mit bis zu 700 ms zusaetzlicher Wartezeit in der Serie. Nach M2 werden 1,4 s aufgezeichnet. Im Einzeltest verwenden beide Richtungen fuer den Wegvergleich die ersten 700 ms, bevor die erneute Zentrierung eingreifen kann.
+
+## V3.84 - Serielle Ausgabe ohne DMA
+
+Alle Tests senden wieder ueber USART2 auf PA2 mit 115200 Baud, 8N1. In der Automatikserie prueft die Hauptschleife das freie Senderegister und sendet hoechstens ein Zeichen je Aufruf. So bleibt das Balancieren aktiv. Erst nach Motorstopp wartet die Firmware auf das letzte Stopbit. Bei einem Fehler kann das letzte Paar erneut ueber USB gesendet werden. Die Taktstatistik bleibt erhalten. Das Skript liest auch aeltere DMA-Protokolle.
+
+## V3.83 - Zentrierung und DMA-Diagnose
+
+Nach der Anlauframpe stehen 2000 ms zur aktiven Ausrichtung bereit. Ausserhalb +/-0,20 Grad aendert sich das gemeinsame Ziel um maximal einen Mikroschritt je 49 ms, sobald beide ICs die bisherige Position melden. Die Raeder erhalten die Vorgabe um einen Regeltakt versetzt. Der normale Radregler und die Umkehrhysterese pausieren waehrend der Positionierung. Anschliessend bleibt das Ziel bis zur Ruhefreigabe fest. Ein fehlender Nachweis gibt keinen Fahrimpuls frei. Oberhalb 12 Grad/s gefilterter Drehgeschwindigkeit oder 5 Grad Neigung bricht die langsame Positionierung ab. Das Fahrzeug sichern.
+
+Die beiden Mechanikrichtungen dauern jeweils 2800 ms. Vor der Gegenrichtung beginnt nach 700 ms erneut die Ausrichtung. In der Serie sind 700 ms zusaetzliche Wartezeit moeglich. Zentrierschritt in der CSV enthaelt -1, 0 oder +1 je Rad, ausserhalb der Positionierung ist das Feld leer.
+
+LearnDist.cmd zeigt maximal 20 Zeilen pro Test. Dateien und Zwischenablage bleiben vollstaendig. Die Serie zaehlt die MPU-Intervalle unter und ueber 7 ms vor der Datenreduktion. Bei nur einer Probe ist keine Taktbewertung moeglich. DMA-Code 0 bedeutet kein erkannter Fehler, 1 Transfer- oder Direktmodusfehler, 2 Zeitlimit, 3 Restdaten, 4 Adress- oder Laengenfehler, 5 Startfehler, 6 Formatfehler, 7 Ring voll, 8 Zeitlimit beim Abschluss. FIFO-Ereignisse werden ueber die Serie gezaehlt.
+
+## V3.82 - Gemeinsame Tests fuer TMC222 und AMIS30624
+
+Nach InitTest unter **dyn.MassVert** den vierten Eintrag **Serie ABC x3** waehlen. Fuer beide Fahrzeuge gelten Kp 30, Kd 450, Kv 1,5 als Startwerte und dieselben Motorindizes (IRun 15, IHold 7, Vmin 1, Vmax 0, Acc 4, Step 3). PWM und Sensorabgleich bleiben hardwareabhaengig. Der Editor aendert die Reglerwerte gemeinsam, die Montagekorrektur je Fahrzeug.
+
+| Profil | Rampe je Richtung | Plateau | Spitze | Sollweg je Impuls |
+|---|---|---|---|---|
+| A | 100 ms | 0 ms | 12 mm/s | 1,20 mm |
+| B | 100 ms | 60 ms | 12 mm/s | 1,92 mm |
+| C | 160 ms | 0 ms | 12 mm/s | 1,92 mm |
+
+Stand, Fahrt und beide Mechanikrichtungen beginnen mit aktiver Zentrierung. Die Motoren korrigieren den Pitch bis +/-0,20 Grad fuer mindestens 300 ms. Der InitTest bleibt motorlos. Nach der einmaligen Zentrierung im Stand wird der Trim abgeschaltet, um die Drift beobachten zu koennen. Die 15 s umfassen die Ausrichtung. Ohne Freigabe endet die Standprobe mit Nullage fehlt.
+
+Bei einem fehlerhaften Datenblock speichert LearnDist.cmd den Empfang als Empfang_*.raw, meldet die auffaellige Probe und wartet weiter. Bei Bedarf USB erneut am Fahrzeug waehlen. Der fehlerhafte Block wird nicht als gueltige Messung ausgewertet.
+
+## V3.81 - AMIS-Serie mit aktivem Balancieren und DMA
+
+Vor dem Versuch LearnDist.cmd starten, Fahrzeug sichern und InitTest sowie Einzelprofil A pruefen. Bei **dyn.MassVert / Serie ABC x3** bleibt die Regelung zwischen den neun Paaren aktiv. Auf die Serie trifft die Motorpause aus V3.80 nicht mehr zu. B1 beendet die Serie am Fahrzeug. Q beendet nur die PC-Aufzeichnung. USB erneut kann nur das zuletzt im RAM gehaltene Paar wiederholen.
+
+Die Lernvorgaben sind Kp 30 und Kd 450. Beide Richtungen verlangen 300 ms mit Pitch innerhalb +/-0,20 Grad, gefiltertem Gyromittel ueber 98 ms innerhalb +/-3 Grad/s, Einzelwert innerhalb +/-12 Grad/s und Radtempo aus IC-Positionen ueber 98 ms innerhalb +/-2 mm/s. Beim Start muss die Zentrierung abgeklungen sein. Eine fehlende Ruhelage kann ein Profil ueberspringen. Das naechste Paar braucht erneut eine Freigabe. Schutzabschaltungen beenden die Serie.
+
+Format 33 uebertraegt laufend per USART2 mit 115200 Baud, 8N1. Der PC speichert pro Paar einen Block. In den ersten 420 ms je Richtung werden die alternierenden Radpositionen und Gyrowerte im Regeltakt gesendet, sonst vorwiegend Radpaare alle 49 ms. MaxDt_ms und Spaet7ms beziehen sich auf alle aufgezeichneten MPU-Intervalle. Die Diagnose nennt je Kriterium die gesperrte Zeit und die Zahl der unterbrochenen Ruhefenster.
+
+Der PC interpoliert L/R auf gemeinsame Zeitpunkte. Er bestimmt die Winkelbeschleunigung aus der Gyrosteigung und die Radbeschleunigung aus einem quadratischen Wegfit pro Profilphase. Besonders kurze Plateaus reagieren empfindlich auf die Schrittaufloesung. Die Achsbeschleunigung beruht auf dem Modell mit 55 mm Radius. IC-Schritte sind keine unabhaengige Messung des Rollwegs. Schlupf, Schwerpunktlage und Massentraegheit lassen sich daraus allein nicht eindeutig bestimmen.
+
+## V3.80 - AMIS-Serie und automatische Ausrichtung
+
+1. LearnDist.cmd starten, Fahrzeug sichern und InitTest durchlaufen.
+2. Unter dyn.MassVert zuerst A einzeln testen. Nur bei erfolgreicher Ausrichtung und sicherem Stand Serie ABC x3 auswaehlen. Die Serie startet neun Paare in der Reihenfolge ABC ABC ABC.
+3. Das Fahrzeug bleibt beaufsichtigt. Zwischen den Paaren werden die Motoren gestoppt und der Haltestrom deaktiviert. Danach startet die Freigabe mit Abstandsvorschau automatisch neu. B1 beendet die Serie am Fahrzeug. Q beendet nur das PC-Programm.
+4. Bei einem Abbruch gibt es keinen automatischen Neustart. USB erneut wiederholt nur das letzte Paar. Die Verbindung hat keinen Rueckkanal fuer eine Speicherquittung.
+
+Vor beiden AMIS-Mechanikimpulsen korrigiert der Radkreis die Lage mit maximal 2 mm/s Zusatztempo und 12 mm/s2 Aenderungsrate. Die Freigabe erfordert 300 ms durchgehend innerhalb von +/-0,20 Grad, gefilterte Drehrate maximal 3 Grad/s, internes Tempo maximal 2 mm/s und abgeklungene Korrektur. Keine Aenderung des MPU-Offsets. Die Grenze pitchKipp bleibt bei +/-5 Grad. Serienstart bis 8,5 s nach Motorfreigabe. M2 fruehestens nach 1,4 s, maximal 3 s Zusatzwartezeit. Bei Einzeltests bleibt das Zeitraster fest.
+
+Pro Serienpaar ein Block im Format 32. Die CSV enthaelt die ersten 420 ms je Impuls im 7-ms-Takt, ausserdem alle synchronen Radpaare und den letzten Messpunkt. Die Maxima der 300-ms-Startfenster stammen aus dem vollstaendigen RAM-Protokoll. Die M2-Sperrmaske sammelt Pitch (1), Gyro (2) und Tempo (4). Der Dateiname enthaelt Serienkennung, laufende Nummer und Profil. Auswertung einer Serien-CSV mit LearnDist.ps1 -InputFile <Datei>. Einzelmessungen verwenden weiter Format 29.
+
+## V3.79 - Kurzimpulse zur Mechanikmessung am AMIS30624
+
+Die V3.78-Messungen vom 30.12.2026 um 15:22 liefen bereits mit pitchKipp = 5 Grad. Der aktuelle Wert bleibt erhalten. Der historische Eintrag zu 8 Grad beschreibt den urspruenglichen Stand. Kp 26, Kd 425 und die TMC-Profile bleiben gleich.
+
+| AMIS | Rampe je Richtung in ms | Plateau in ms | Spitze in mm/s | Sollweg je Impuls in mm |
+|---|---:|---:|---:|---:|
+| A | 100 | 0 | 12 | 1,20 |
+| B | 100 | 60 | 12 | 1,92 |
+| C | 160 | 0 | 12 | 1,92 |
+
+Zuerst A am gesicherten Fahrzeug messen. M1 beginnt rueckwaerts, M2 nach 1400 ms vorwaerts. Fuer beide Impulsstarts zusaetzlich hoechstens 2 Grad Pitchbetrag und 3 Grad/s im gefilterten Gyro. Bei zu hoher Bewegung vor M2 endet die Messung. Impulse beendet meldet nur das Ende des Zeitprogramms. Erst bei wiederholbar kleinen Ausschlaegen und vollstaendigem Paar C und B vergleichen.
+
+LearnDist.ps1 wertet auch gespeicherte V3.78-CSV mit -InputFile aus. Je Richtung wird der letzte synchrone Punkt vor oder am Start als Bezug gewaehlt. Der TOF streut bereits im Stand, seine Standardabweichung wird ueber 500 ms angegeben. Die Steigung der korrigierten Gyro-Rate von 70 bis 175 ms beschreibt die fruehe Winkelbeschleunigung einschliesslich einer eventuell schon eingeleiteten Bremsung. Die Gegenneigung ist die Ausgleichssteigung von minus Delta-Pitch ueber Radweg bis zum Radextrem im Zeitfenster bis 100 ms nach Rampenende. Mindestens drei ausgelenkte Paare sind erforderlich. Die Schaetzung beschreibt das geregelte Fahrzeug. Schwerpunkt, Traegheit und Rollradius koennen aus diesen kurzen Wegen nicht eindeutig berechnet werden.
+
+## V3.78 - Feste Kippgrenze und Mechanikmessung
+
+- Beide Fahrzeuge beginnen mit Kp 26 und Kd 425. Die getrennten Einstellungen und der automatische Gyro-Abgleich bleiben erhalten. Nach erfolgreicher Kalibrierung zeigt TOF-MPU-Werte unter GOff den aktiven Offset in Grad/s an (RAM).
+- Der manuelle Falltest entfaellt. Fuer dyn.MassVert gilt pitchKipp = 8 Grad in beiden Richtungen, bezogen auf den Pitch vor Abzug der Profilstartlage. Stand und separate Fahrt behalten ihre Schutzgrenzen.
+- Beim Start von A, B oder C werden linke und rechte Radposition sowie Achsweg als Bezug gespeichert. Die Treiberzaehler laufen weiter. Maximal 25 mm ab Paarstart und 35 mm ab Motorfreigabe. Der Start erfordert damit an jedem Rad und an der Achse hoechstens 10 mm Versatz.
+- Startmaske im 49-ms-Raster ab 3 s. Leer bedeutet keine Pruefung, 0 bedeutet Freigabe. Bits 1/2/4/8/16/32/64/128 stehen fuer Ruhe, Rad links, Rad rechts, Achse, Tempo, fehlenden aktuellen TOF-Wert, Abstand und Pitch. Mehrere Sperren koennen gleichzeitig wirken.
+- Die Datei *_Mechanik49ms.csv zeigt auch abgebrochene Fahrten. Rad, Kippkorrektur (Achse minus Rad), Achse und TOF beziehen sich fuer M1 und M2 auf denselben Paarstart. Positive Werte zeigen nach vorn. Fehlende TOF-Werte bleiben leer. Ruecklauf ist die Strecke vom Achsextrem in Sollrichtung bis zum letzten Messpunkt der Phase.
+- Standziel in der PC-Auswertung fuer V3.77 und V3.78 bei vollstaendigem Standtest. In den letzten 3 Sekunden muss die Streuung nach linearem Trendabzug unter 0,5 Grad liegen, der Betrag der Drift bei maximal 0,10 Grad/s und der Betrag des Pitch bei maximal 5 Grad. Weniger als 5 Prozent der Takte duerfen das Tempolimit erreichen. Am Ende muss das Ruheflag gesetzt sein.
+
+## V3.77 - Zwei Fahrzeuge, Gyro-Abgleich und einzelne Fahrpaare
+
+Eine Firmware fuer beide Fahrzeuge. Zwei TMC222 waehlen den TMC-Satz,
+zwei AMIS30624 den AMIS-Satz. Beide starten mit Kp 50, Kd 500, Kv 1,5/s,
+FF 50 % fuer Fahrt, Hysterese 2 und 110 mm Luftreifen. Die 2 mm Eindruck
+und 30 mm Kontaktlaenge sind fuer das zweite Profil vorerst Annahmen.
+Die Treiber behalten Vmax 0 (TMC) bzw. 5 (AMIS). Beide Treiberzeilen
+enthalten die konfigurierten Indizes und den Haltestromcode bei Freigabe.
+Sie sind keine Messung des Stroms oder der tatsaechlichen Raddrehung.
+
+1. Im Learn-Menue zeigt Parameter den Fahrzeugtyp. Der letzte Wert
+   MPU cGrad korrigiert nur die Montage im Lernmodus. Schritt 5 cGrad
+   entspricht 0,05 Grad. Positiver Wert wird vom angezeigten Pitch
+   abgezogen. Nur anhand einer bekannten mechanischen Referenz aendern.
+   Nach Montageaenderung und nach Reset ist der InitTest erforderlich.
+   Alle Editorwerte und Kalibrierungen gelten im RAM bis zum Reset.
+2. InitTest ohne Antrieb. Bei Blau etwa eine Sekunde ruhig innerhalb
+   +/-5 Grad halten, bis Gelb erscheint. Dann ca. 12 Grad vor und bei
+   Cyan zurueck neigen. Der Abgleich benoetigt mindestens 100 Proben
+   ueber 1 s, maximal 0,60 Grad/s Gyrostreuung, maximal 0,30 Grad
+   Winkelstreuung und maximal 0,15 Grad Differenz zwischen den
+   Halbfenstern bei gleichmaessigem Takt. Der Rohmittelwert darf bis
+   +/-8 Grad/s betragen. Erst die bestandene Bewegungspruefung gibt
+   diesen Wert frei. Im TFT erscheint der Bias in Milligrad/s.
+3. Kippgrenze bei Blau ebenfalls ruhig halten. Erst bei Gelb neigen.
+   Bei mehr als 0,50 Grad/s Restfehler sperrt die Firmware den Test
+   und fordert einen neuen InitTest an. Das Fahrzeug gegen Sturz sichern.
+4. Stand 15s pruefen. Beide Fahrzeuge mit gleichen Reglerwerten und
+   gleichem Untergrund vergleichen. Reifendruck und Profil festhalten.
+5. dyn.MassVert startet nach Auswahl eines Paares mit eigener Standprobe.
+   Referenzobjekt horizontal 75 +/-10 mm ab Sensor, Fahrzeug sichern.
+   M1 faehrt rueckwaerts, M2 vorwaerts. Jede Richtung dauert einschliesslich
+   Nachlauf 1400 ms. B1 bricht ab. Die Fang- und Winkelgrenzen bleiben aktiv.
+
+| Paar | Rampe und Bremse | Plateau | Spitze | Sollweg je Richtung |
+| --- | ---: | ---: | ---: | ---: |
+| A kurz | 180 ms | 280 ms | 26 mm/s | 11,96 mm |
+| B lang | 180 ms | 540 ms | 26 mm/s | 18,72 mm |
+| C sanft | 360 ms | 360 ms | 26 mm/s | 18,72 mm |
+
+A/B prueft die Plateaudauer, B/C die Beschleunigung bei gleichem Weg.
+Die Dateinamen enthalten Fahrzeug und gegebenenfalls Paar. LearnDist.ps1
+und Mechanik.ps1 zusammen aktualisieren. Parametervergleich.csv gruppiert
+nach Fahrzeug, Montage, Paar und Reglerwerten. PD1/2 und RadSoll1/2 sind
+integrierte Geschwindigkeitsvorgaben in mm. Positive Kompensation bedeutet,
+dass der Pitchregler die Vorgabe reduziert. Die Wegspalten vergleichen
+200-ms-Mittelwerte vor und am Ende jeder vollstaendigen Richtung.
+TOF ist auf Vorwaerts positiv umgerechnet. Fehlende Werte sind keine Nullen.
+Teilfahrten bleiben im Einzelbericht. Ein Einzelpaar reicht nicht zur
+Bestimmung der Massentraegheit. Die Protokolle bis V3.76 bleiben lesbar.
+
+## V3.76 - Luftreifen unter Last
+
+Bei 1489 g und 2 mm Eindrueckung liegt die Achse 53 mm ueber dem Boden.
+Die statischen Hoehen von MPU und TOF betragen damit 118 und 113 mm.
+Die Sehne des abgeflachten Kreises ist 2*sqrt(55^2-53^2) = 29,4 mm lang.
+Die geschaetzten 30 mm Kontaktlaenge sind weder Totweg noch Kippgrenze.
+Fuer Radweg und Pitchkorrektur gilt bis zur Kalibrierung der Nenndurchmesser
+110 mm. Die TOF-Bodengrenze verwendet dagegen die belastete Achshoehe.
+
+Standprobe zuerst. Zum Abfangen sind mindestens 250 ms innerhalb +/-5 Grad
+mit maximal 1 Grad Spitze-Spitze erforderlich. Fuer das Ruhemerkmal gelten
+0,50 Grad Standardabweichung in 1,5 s, fuer den Pendelabbruch weiter 0,65 Grad.
+Fahrfreigaben und Winkelabschaltungen bleiben unveraendert.
+
+dyn.MassVert wie unten gesichert mit demselben Ziel und Boden wiederholen.
+Nur im aktiven Profil gilt die Weggrenze 25 mm statt 20 mm. M3 mit M7
+(rueckwaerts), M4 mit M8 (vorwaerts) vergleichen. Gleiche 180-ms-Rampen
+auf 26 mm/s, Plateau 280 bzw. 540 ms, Sollweg 11,96 bzw. 18,72 mm.
+Beide Befehle beginnen identisch. Erst nach 460 ms unterscheiden sie sich.
+
+PowerShell vergleicht den ersten Radzaehlerweg von 3 mm mit der ersten
+von zwei aufeinanderfolgenden Bestaetigungen durch Rad, Achse und TOF
+(je >=3 mm in Sollrichtung, Achse und TOF innerhalb 2 mm oder 30 %).
+Das 49-ms-Raster, Sensorlaufzeiten, Schlupf und Chassisrotation beeinflussen
+die Differenz. Der IC-Zaehler misst keine unabhaengige Reifenbewegung.
+Ein fehlender Nachweis belegt keine bestimmte Losbrechkraft. Bei
+geaenderter Last oder Reifendruck Eindrueckung und Kippversuche wiederholen.
+
+## V3.75 - Mechanik und Fahrnachweis
+
+Die V3.74-Handversuche vom 30.12. ergaben relativ zum Start hinten
+3,012 und 3,704 Grad, vorne 10,793 und 11,793 Grad. Das sind
+Ereigniswinkel bei manueller Anregung, keine garantierten Umfallwinkel.
+Bei der Rueckrechnung des Fallbeginns stoppt V3.75 vor einer Drehrate
+mit entgegengesetztem Vorzeichen. Fuer dyn.MassVert gelten ab Profilstart
+80 % des kleineren Betrags je Seite (-2,410 und +8,634 Grad).
+Wiederholte Handtests koennen jede Seite unabhaengig weiter begrenzen.
+Die absolute Abschaltung bei +/-10 Grad und die Wegwache bleiben aktiv.
+
+Vor dem Test Fahrzeug mechanisch gegen Sturz sichern, Raeder frei rollen
+lassen und ein festes Ziel bei 75 +/-10 mm horizontal aufstellen.
+Das erste Profil ist rueckwaerts. Jeweils zwei gegenlaeufige Fahrten mit
+26 mm/s. Rampen 250/180/120/180 ms, Plateaus 210/280/340/380 ms.
+Der Radkreis bekommt die Profilbeschleunigung zu 100 Prozent und den
+begrenzten Pitch-PD-Anteil als Geschwindigkeitskorrektur. Kv bleibt
+in der Standphase aktiv. Die Fahrt-Einstellung FF bleibt unveraendert.
+PowerShell rekonstruiert den Radkreis aus Zeit, IC-Positionen und MPU.
+
+Nach Motorstopp vergleicht die Firmware die letzten 200 ms vor und am
+Ende jeder Teilfahrt. Pro Fenster mindestens drei frische Rad-/TOF-Paare.
+Radweg in Sollrichtung, Achs- und TOF-Weg je mindestens 3 mm in
+Sollrichtung, Differenz hoechstens 2 mm oder 30 Prozent des Achswegs,
+je nachdem, welcher Wert groesser ist. Bit 0 bis 7 der Fahrmaske
+bezeichnet M1 bis M8. Ohne mindestens ein zusammengehoeriges Paar
+erscheint Fahrpaar fehlt. Fuer die Modellbildung prueft Mechanik.ps1
+zusaetzlich die Einzelraeder und die Stellgrenzen.
+
+Stand 15s prueft weiterhin zuerst 250 ms innerhalb +/-2 Grad in den
+ersten 4,2 s. Nicht abgefangen bedeutet, dass dieses Fenster fehlte.
+Eine ruhige Schraeglage ausserhalb des Fensters kann das ausloesen.
+
+## V3.74 - Freigabe und Fallbeginn
+
+Nach InitTest den motorlosen Test Kippgrenze waehlen. Vorher gegen
+Sturz sichern. Bei Blau ruhig und aufrecht halten, bei Gelb langsam
+in eine Richtung neigen. Alternativ die geneigte Lage kurz halten.
+Die Stuetzkraft sanft reduzieren, bei beginnendem Kippen sofort auffangen.
+Pro Richtung mindestens zweimal mit gleicher Ausgangslage wiederholen.
+
+Freigabe durch Neigen mit 0,3 bis 15 Grad/s fuer 100 ms bei weniger
+als 60 Grad/s2 oder durch Halten fuer 100 ms mit maximal 2 Grad/s und
+0,3 Grad Abweichung. Halten und Fallnachweis setzen mindestens 1 Grad
+Auslenkung und gleiche Vorzeichen von Pitch und Auslenkung voraus.
+Die Freigabe bleibt auf derselben Seite 1500 ms erhalten.
+Ab 60 Grad/s2 nach aussen fuer mindestens 35 ms und 5 Grad/s Zuwachs
+wird der Beginn bis maximal 100 ms zurueckverfolgt, solange die
+Beschleunigung mindestens 15 Grad/s2 betraegt und die Seite freigegeben ist.
+Die Abbruchgrenzen +/-10 Grad und 30 s bleiben unveraendert.
+
+Format 31 speichert die letzten maximal 5 s. Richtung ist das Vorzeichen
+der Auslenkung ab Start. Quelle 0/1/2 bedeutet gesperrt/Neigen/Halten.
+Alter_ms misst die Zeit seit der letzten Erneuerung. Neigen_ms, Halten_ms
+und Pruefung_ms zeigen die Dauer des laufenden Abschnitts. Freigabe und
+Phase enthalten die Klartexte. Beginn, Schwelle und Bestaetigt markieren
+die drei Zeitpunkte eines bestaetigten Ereignisses. Ohne Bestaetigung
+bleiben die Marker null. Die MPU allein kann einen Handstoss nicht ausschliessen.
+Die Regeln zur beidseitigen Uebernahme in dyn.MassVert aus V3.71 gelten weiter.
+
+## V3.73 - Reihenfolge im Lernmenue
+
+Bei vollstaendiger Hardware steht **Learn ...** an erster Stelle.
+Empfohlene Reihenfolge nach dem Einschalten ist InitTest, Kippgrenze,
+Parameter, Stand 15s, dyn.MassVert und Fahrt -25mm. USB erneut steht
+nach einer Uebertragung direkt vor Zurueck. Nur der erfolgreiche InitTest
+ist Voraussetzung fuer die weiteren Tests. Parameter bleiben frei zugaenglich.
+
+## V3.72 - Lernparameter
+
+Kp 0 bis 22000 in Einerschritten, Kd 0 bis 2400 in Fuenferschritten.
+Startwerte bleiben 50 und 500. Null deaktiviert den jeweiligen Anteil.
+Bei 0/0 fehlt die Pitch-PD-Stabilisierung. Kv und Profilbefehle koennen
+weiterhin die Raeder bewegen. Fahrzeug mechanisch sichern.
+Der manuelle Kipptest bleibt motorlos und unabhaengig von Kp und Kd.
+Die Plausibilitaetspruefung wertet auch Bewegungen unter einem Mikroschritt
+aus. Die Grenzpruefung arbeitet unabhaengig von den eingestellten Gewinnen.
+
+## V3.71 - manuelle Kippgrenze und Parameter
+
+Nach InitTest im Lernmenue **Parameter** waehlen, um Kp, Kd, Kv und FF
+zu bearbeiten. Letzter Druck uebernimmt alle vier Werte bis zum Reset,
+B1 verwirft den Entwurf. FF wirkt nur in Fahrt. Die Versuche starten
+direkt mit ihrer Vorpruefung. Nach USB geht es zurueck ins Lernmenue.
+
+**Kippgrenze** ersetzt den Impulstest aus V3.70. Keine Motorfreigabe,
+kein Referenzobjekt erforderlich. Fahrzeug vorher mechanisch gegen Sturz
+sichern. Nicht auf eine LED als Fallsicherung verlassen. Bei Blau etwa
+eine halbe Sekunde ruhig und aufrecht halten (innerhalb +/-5 Grad).
+Ab Gelb mit ca. 1 bis 3 Grad/s in eine Richtung bewegen, den stuetzenden
+Druck sanft verringern, ohne zu schubsen. Sofort auffangen, sobald
+das Chassis von selbst wegkippt. Rot meldet das Messende. B1 bricht ab.
+Je Richtung mindestens zwei Durchgaenge mit gleicher Ausgangslage.
+
+Der Gyro wird nach Offsetabzug mit 18 ms Zeitkonstante geglaettet.
+Die Differenz ueber sechs Intervalle nutzt reale Zeitstempel. Nach
+mindestens 250 ms langsamem Neigen und 1 Grad Auslenkung muss die
+Beschleunigung nach aussen mindestens 35 Grad/s2 fuer 42 ms erreichen
+und das Tempo um mindestens 3 Grad/s zunehmen. Gemeldet wird der
+Anfang dieses Abschnitts. Filter und Schwellen verursachen Verzug.
+Handkraefte sind nicht messbar, ein Stoss kann die Erkennung ausloesen.
+Ohne Nachweis endet der Test spaetestens nach 30 s oder bei +/-10 Grad.
+
+USB-Format 30 speichert nur die letzten maximal 5 s bis zur Bestaetigung
+oder zum Abbruch. Die Spalte Beginn markiert den erkannten Zeitpunkt.
+Winkel in Milligrad, Raten in Milligrad/s, Beschleunigung in Milligrad/s2.
+TXT und Zwischenablage enthalten auch die Werte in Grad und Grad/s2.
+
+Eine passive Fallmessung beschreibt keine aktive Abfangfaehigkeit.
+Nur dyn.MassVert erhaelt eine zusaetzliche Abbruchgrenze, sobald je
+Richtung zwei aufeinanderfolgende bestaetigte Auslenkungen auf 20 %
+des kleineren Betrags uebereinstimmen. Verwendet werden 80 % des
+kleineren Betrags ab der jeweiligen Ruhelage. Bei widerspruechlichen
+Ergebnissen bleibt die Zusatzgrenze inaktiv. Reset und neuer InitTest
+loeschen die Werte. Die bisherigen absoluten Grenzen bleiben erhalten.
+
+## V3.70 - dyn.MassVert und Kippgrenze
+
+Nach InitTest mit mechanischer Fallsicherung und frei rollenden Raedern
+Kippgrenze starten. Ziel wie unten. Abbruch mit B1. Nach der Standprobe
+folgen drei Impulspaare mit 24 mm/s, je 80 ms Rampe und 40/120/200 ms
+Plateau. Der Test bestimmt die beobachtete Abfangfaehigkeit des geregelten
+Fahrzeugs. Ein statischer Umfallwinkel oder eine Sturzgarantie laesst
+sich daraus nicht ableiten. Alle sechs Stufen bestanden bedeutet nur,
+dass die Grenze im geprueften Bereich nicht erreicht wurde.
+
+Bei 1470 ms muss der letzte Abschnitt von 200 ms innerhalb von +/-1 Grad
+um die Startlage liegen, mit maximal 5 Grad/s und 4 mm/s Reglertempo.
+Bei fehlender Rueckkehr oder ab 8,5 Grad absolut mit weiter nach aussen
+gerichteter Drehrate endet der Versuch. Absolute Abschaltung bei +/-10 Grad.
+Fangtest im TXT nennt die Startlage, die Spitzen der abgefangenen Stufen und
+die Ausschlaege der abgebrochenen Stufe in Milligrad.
+
+Nach mindestens zwei erfolgreichen Stufen und mindestens 0,5 Grad
+Ausschlag je Richtung setzt die Firmware fuer dyn.MassVert zwei Grenzen
+relativ zur jeweiligen Startlage. Sie verwendet 80 % des groessten jeweils
+abgefangenen Ausschlags, vorab begrenzt auf den Ausschlag einer erfolglosen
+Stufe, wenn dieser mindestens 0,5 Grad betrug. Bei Erreichen stoppt der
+Versuch mit Fangreserve. Die Grenzen gelten im RAM bei gleichen Kp, Kd
+und Kv bis Reset oder neuem Kipptest. Bei fehlender Kalibrierung gelten
+nur die bisherigen Schutzgrenzen. Nach dem USB-Versand mit B1 zur Auswahl.
+
+MECH_HOLD_1_MS bis MECH_HOLD_4_MS in BALO/Inc/balancer_t.h gelten
+paarweise fuer M1/M2 bis M7/M8. Maximal 110/510/710/510 ms lassen
+mindestens 240 ms Nachlauf. Die Vorgaben bleiben 100/300/400/100 ms.
+Der PC liest die Zeiten aus der Profilzeile. Ein laengeres Plateau
+veraendert den Sollweg und den Zeitpunkt der Bremsung, nicht die
+Rampensteigung.
+
+## V3.69 - dyn. Massenverteilung
+
+Nach InitTest im Lernmenue direkt unter Stand 15s separat auswaehlen.
+Der Test startet nach der Parametereingabe mit einer eigenen Standphase.
+Ein frei rollendes Fahrzeug gegen Sturz sichern, ohne die Bewegung durch
+Handkraefte zu beeinflussen. Ebener Boden und festes, senkrechtes Ziel
+bei 75 +/-10 mm horizontal. B1 beendet den Versuch. Keine Flash-Aenderung.
+
+Der 15-s-Lauf gibt nach 3 bis 5,8 s bei ruhiger Lage acht Geschwindigkeits-
+vorgaben zur Standregelung hinzu. 16 mm/s Spitze, je 1150 ms einschliesslich
+Pause. Je Paar erst rueckwaerts, dann vorwaerts. Die Sollwege beziehen sich
+auf die Einspeisung vor PD, Kv und Begrenzungen. Das normale Fahrprofil mit
+Kippimpuls bleibt separat. Der Mechaniktest nutzt die 10-Grad-Abschaltung
+in beiden Richtungen und 20 mm Weggrenze.
+
+| Paar | a und b in mm/s2 | Rampen je ms | Plateau ms | Weg je Richtung mm |
+|---|---:|---:|---:|---:|
+| M1/M2 | 40 | 400 | 100 | 8 |
+| M3/M4 | 80 | 200 | 300 | 8 |
+| M5/M6 | 160 | 100 | 400 | 8 |
+| M7/M8 | 80 | 200 | 100 | 4,8 |
+
+LearnDist.cmd wie gewohnt starten. LearnDist.ps1 laedt Mechanik.ps1 aus
+demselben Ordner. In der CSV stehen M1 bis M8 in Fahrphase und die Abschnitte
+in FF_Phase. VFF_mm_s und WegFF_mm zeigen die Testvorgabe. VSoll_mm_s und
+Sollweg_mm bleiben null, da der -25-mm-Wegregler aus ist. TXT und Zwischenablage
+enthalten die Einzelvergleiche. Die Stepperzaehler sind keine externen Encoder.
+
+Bei mindestens zwei in beiden Richtungen bestaetigten Paaren wird der kleinste
+mittlere Vergleichswert gemeldet. Er addiert den mittleren relativen Wegfehler
+beider Sensorwege, maximale Pitchaenderung / 10 Grad und Gyro-RMS der ersten
+240 ms nach dem Bremsen / 20 Grad/s. Die Pitchwerte sind beobachtete Extrema
+relativ zur Ausgangslage. Es sind keine freigegebenen Sollwinkel. Rampen sind
+symmetrisch, eine getrennte Optimierung von Anfahren und Bremsen erfordert
+weitere Versuche. Den besten Kandidaten mit mehreren Laeufen kontrollieren.
+
+### Grenzen der Parameterschaetzung
+
+Fuer den wirksamen Rolldurchmesser dient die Steigung des TOF-Wegs ueber
+dem aus Radwinkel und Pitch berechneten Achsweg. Beide verwenden den Pitch.
+Schlupf, Bodenunebenheiten oder eine bewegte Referenz verfaelschen das Ergebnis.
+Die Auswertung verwirft zu kurze, widerspruechliche und begrenzte Teilfahrten.
+
+Das Kleinwinkelmodell eliminiert das innere Motormoment. In SI-Einheiten gilt
+naeherungsweise g*Pitch = A*a_Achse + B*Pitchbeschleunigung + C.
+Mit Gesamtmasse m=1,489 kg, Radius R und Summe der beiden Radtraegheiten Jw
+folgen h=(R+Jw/(m*R))/(A-1), x=-C*h/g und J=m*(h*(B-R)-h*h-x*x).
+h und x beziehen sich auf die Radachse bei Pitch null. J ist die effektive
+Nicktraegheit um den Schwerpunkt ohne Eigendrehung der Raeder. Der seitliche
+Versatz ist bei Geradeausfahrt unbeobachtbar. Bei bekannter Radtraegheit
+LearnDist.cmd -WheelInertia <Summe in kg m2> verwenden. Standardwert 0
+vernachlaessigt sie. Ohne Kenntnis von Jw sind h und J nicht eindeutig.
+Ein Pitch-Nullfehler oder Gefaelle erscheint als horizontaler Schwerpunktversatz.
+Rollwiderstand, elastische Reifen und Reglerkopplung koennen die Schaetzung
+auch bei hohem R2 verzerren. Nur bei ausreichender Anregung, Laufqualitaet
+und plausiblen Parametern werden bedingte Modellwerte ausgegeben.
+
+## V3.68 im Lernmodus
+
+Das Fahrzeug gegen Umkippen sichern und ein feststehendes Referenzobjekt
+verwenden. Vor dem Versuch bleibt das Startfenster bei 75 +/-10 mm.
+Der Kippimpuls hat 80 ms Anstieg, bis zu 300 ms Plateau bei 25 mm/s
+und 80 ms Abstieg. Daraus folgen 9,5 mm plus 0,5 mm Reserve, maximal
+460 ms Vorsteuerung und 710 ms bis zum Abbruch "Neigung fehlt".
+Bei -10 Grad endet der Impuls vorzeitig. Die Abschaltung ab Impuls
+bleibt bei -12/+10 Grad, vorher und im Stand bei +/-10 Grad.
+
+Nach der Winkelbestaetigung laeuft das Profil fuer -25 mm. Bis zum
+Translationsnachweis bleibt der Sollwinkel bei -10 bis -10,5 Grad.
+Die Korrektur nutzt den Geschwindigkeitsfehler und die Profilbeschleunigung.
+Die Pendelwache bewertet die Streuung um die geplante Kippbewegung.
+Der Istwinkel kann mechanisch vom Sollwert abweichen.
+
+Je sieben frische Radpaare und TOF-Messungen im 49-ms-Raster bilden
+ein Fenster. Verglichen werden die Mittel der ersten und letzten drei
+Werte (etwa 196 ms Abstand). Beide pitchkorrigierten Wege muessen
+mindestens 2 mm rueckwaerts betragen. Die erlaubte Differenz ist das
+Maximum aus 2 mm und 35 Prozent des Achsweges. Mindestens zwei der
+drei TOF-Differenzen muessen mindestens 1 mm Abstandszunahme zeigen.
+Radweg, aktuelle Rad- und Achsgeschwindigkeit muessen negativ sein.
+TOF-Aussetzer verwerfen das Fenster. Nach zwei aufeinanderfolgenden
+Treffern beginnt im naechsten MPU-Takt die Freigabe mit maximal 18 Grad/s
+zum fahrabhaengigen Sollwinkel, nach Profilende zu genau 0 Grad.
+Ohne Nachweis nach 850 ms endet der Versuch mit "Translation fehlt".
+
+Die CSV enthaelt VAchseFenster_mm_s, VTOFFenster_mm_s, Treffer (leer
+ohne Fenster), Aufrichten (Freigabe) und AAchse_mm_s2 aus aufeinander
+folgenden Fensterwerten. Im TXT stehen auch Fangzeit und Pitchminimum.
+Die Motorzaehler erfassen keine Reifenhaftung. Beide Wegschaetzungen
+verwenden denselben Pitch und sind deshalb nicht vollstaendig unabhaengig.
+
+PowerShell bestimmt nach dem Stopp den Restoffset durch lineare Regression
+von PitchGyro minus PitchAcc gegen die MPU-Zeit. Verwendet werden ruhige
+1,5-s-Fenster ab 500 ms vor dem Impuls bzw. im Standtest. Die Diagnose
+nennt den Restwert, die Spannweite und den zum bisherigen Offset addierten
+Schaetzwert. Kein Wert wird automatisch uebernommen. Bei fehlender Ruhe
+bleibt die Diagnose offen und sperrt keinen Start.
+
+## V3.67 im Lernmodus
+
+Nur in der Lernfahrt ab Kippstart gilt die Abschaltung bei -12/+10 Grad.
+Im Stand und vor Kippstart bleibt es bei +/-10 Grad. Das Fangziel liegt
+bei -10 Grad. Die Vorsteuerung endet spaetestens nach 280 ms. Dann wirkt
+die volle Daempfung auch dann, wenn das Ziel noch nicht erreicht ist.
+Fehlen nach 530 ms die Winkel- und Drehratenbestaetigungen, wird der
+Versuch mit "Neigung fehlt" beendet. Der Impulsweg bleibt unveraendert.
+
+## V3.66 im Lernmodus
+
+Die Fahrt erlaubt vor dem Kippstart +/-4 Grad fuer Mittelwert und aktuelle
+Lage sowie 1 Grad Standardabweichung im 1,5-s-Fenster. Einzelwerte im
+Fenster bleiben auf +/-5 Grad begrenzt. Abschaltung weiterhin bei +/-10 Grad.
+
+Die Kippvorsteuerung steigt in 80 ms auf 25 mm/s, bleibt dort 120 ms und
+sinkt in 80 ms auf null. Bei -5 Grad wird sofort abgefangen. Die 5 mm
+Impulsweg und 0,5 mm Reserve bleiben erhalten. Die gemeldete Plateauzeit
+beschreibt die Vorsteuerung, nicht die gemessene Radgeschwindigkeit.
+
+## V3.65 im Lernmodus
+
+InitTest, Stand und Fahrt bestimmen die Handlage ueber etwa 280 ms.
+Die Gyrostreuung wird protokolliert und blockiert den Start nicht.
+Beim Halten innerhalb von +/-5 Grad unterbricht die Drehrate den
+TOF-Countdown nicht mehr. Die Motoren koennen daher auch bei
+Handbewegung nach dem Countdown starten.
+
+Der vorhandene MPU-Offset bleibt erhalten. Wenn das Geraet vor dem
+InitTest keinen Abgleich im Menue oder in der Messansicht erreicht hat,
+bleibt der Startwert erhalten. PowerShell weist darauf hin. Der dynamische
+Vorzeichentest im InitTest und die Pruefungen im Motorlauf bleiben aktiv.
+
+## V3.64 im Lernmodus
+
+Kp 50, Kd 500 und Kv 1,5/s sind die editierbaren Startwerte. Die feste
+Gyro-Bandsperre im D-Zweig kommt aus defaultParam (a_learnNotchHz 2,35 Hz,
+a_learnNotchPct 50 %, Q 3). Die Pitchfusion und die Freigabe verwenden
+weiterhin ihre eigenen Messsignale. Die Sperre wird im Editor uebersprungen.
+
+Die Einleitung hat ein absolutes Ziel von -5 Grad. Der Dreiecksimpuls mit
+200 ms je Rampe und 25 mm/s Spitze hat 5 mm Sollweg. Die Wegwache erlaubt
+0,5 mm Fangreserve. Solange der Impuls aktiv ist und sowohl die gefilterte
+Gyro-Rate als auch die Mischung im D-Zweig negativ sind, wirken 25 % des
+D-Anteils. Sonst wirken 100 %. Beim ersten Erreichen des Ziels oder nach
+400 ms endet der Impuls dauerhaft fuer diesen Lauf. Zwei aufeinanderfolgende
+Proben mit Pitch <= -5 Grad und Gyro D <= -0,5 Grad/s sowie ein frischer
+TOF-Wert geben die Fahrt frei. Ohne Freigabe endet der Versuch nach 650 ms
+ab Impulsbeginn. Die Winkelabschaltung im Motorlauf erfolgt ab +/-10 Grad.
+Die Startbedingungen und die Pendel-, Weg- und Taktwachen bleiben aktiv.
+Fahrzeug vor dem Versuch mechanisch gegen Umfallen sichern.
+
+Die CSV trennt ImpulsZiel_mGrad von der tatsaechlichen Winkelbewegung.
+KippPhase und D_pct zeigen die Umschaltung. D_voll_mm_s2 und
+D_entfallen_mm_s2 sind aus dem gefilterten Gyro rekonstruierte Anteile.
+D_mm_s2 und WegD_mm beruecksichtigen die Reduktion. RadAbImpuls_mm
+bezieht sich auf das erste gemeinsame Radpaar beim Kippstart.
+Sperre_Hz dokumentiert die Filterfrequenz.
+
+## V3.63 im Lernmodus
+
+Stand und Fahrt verwenden vor dem Start denselben horizontalen Abstand
+ab TOF-Sensor von 75 +/-10 mm. Das Fenster 65 bis 85 mm gilt auch vor
+dem Kippimpuls. Bis 3 mm ausserhalb bleibt nur der Countdown erhalten.
+Die laufende Fahrt darf das Startfenster verlassen. Die separate
+Rohwertpruefung bleibt bei 60 bis 120 mm. InitTest prueft die MPU.
+
+Die Zusammenfassung trennt die absolute Neigung von der Aenderung ab
+Kippstart. LEARN_TIP_DROP_DEG bezieht sich auf die Aenderung. Eine
+Vorgabe von 5 Grad bei 5 Grad absoluter Abschaltung hat bei waagerechtem
+Start keine Reserve fuer die zweite Bestaetigungsprobe.
+
 ## V3.62 im Lernmodus
 
 In BALO/Inc/balancer_t.h bestimmen LEARN_TIP_ACCEL_MS (180 ms) und

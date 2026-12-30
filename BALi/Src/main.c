@@ -79,11 +79,9 @@ static volatile uint32_t measurementMs;
 // Reihenfolge: iRun, iHold (auch nach Wiedereinschalten), vMin, vMax, Beschleunigung
 // V3.25: Vmin-Index fuer TMC222 und AMIS30624 von 2 auf 1 senken,
 // damit die Motoren bei kurzen Stellwegen langsamer anlaufen.
-// V3.44: Nur TMC222 von Vmax-Index 5 auf 0 setzen. Bei Vmin-Index 1
-// sinkt die Startgeschwindigkeit (Vmax/32) von ca. 12,3 auf 5,3 mm/s.
-// AMIS30624 bleibt bei Vmax 5, beide behalten Beschleunigungsindex 4.
-static const uint8_t tmcVmaxIndex = 0;
-static const uint8_t StepPaValue[StepPaCount] = {15, 7, 1, 5, 4};
+// V3.82: Gleiche Indizes an beide Treiber uebergeben. Der bisherige
+// TMC-Wert 0 begrenzt auch beim AMIS die Startgeschwindigkeit.
+static const uint8_t StepPaValue[StepPaCount] = {15, 7, 1, 0, 4};
 static const uint8_t stepMode   = 3;	//!< 1/16 microstepping
 static const bool    stepRotDir = true;	//!< right motor: forward (left motor uses !stepRotDir)
 static I2C_TypeDef *FindDeviceBus(uint8_t address)
@@ -155,7 +153,7 @@ static int CheckAndInitI2cSlaves(uint8_t *DevMask,
             *DevMask &= (uint8_t)~bit;
             motor->icType = stepper.icType;
             bool ready = bus && StepperInitByIC(motor, bus, left ? i2cAddr_motL : i2cAddr_motR,
-                            StepPaValue[0], StepPaValue[1], StepPaValue[2], StepPaValue[3], tmcVmaxIndex,
+                            StepPaValue[0], StepPaValue[1], StepPaValue[2], StepPaValue[3], StepPaValue[3],
                             stepMode, left ? !stepRotDir : stepRotDir, StepPaValue[4], 0);
             if (ready)
             {
@@ -206,13 +204,14 @@ static const struct {
     char *label;
     uint8_t required;
 } modes[] = {
+    // V3.73: Bei vollstaendiger Hardware startet die Auswahl auf Learn.
+    { M_LearnDistCtrl,   "Learn ...",         BALANCE_DEVICES | DevTOF1 },
 	{ M_DispMpuData,     "TOF-MPU-Werte",     DevMPU1 | DevTOF1 },
 	{ M_DispTofData,     "TOF-MPU-Grafik",    DevTOF1 },
     { M_StepFollowPitch, "M_StepFollowPitch", BALANCE_DEVICES },
     { M_Bala,            "M_Bala",            BALANCE_DEVICES },
     { M_FollowRoute,     "M_followRoute",     BALANCE_DEVICES },
     { M_DistCtrl,        "M_DistCtrl",        BALANCE_DEVICES | DevTOF1 },
-    { M_LearnDistCtrl, "Learn ...", BALANCE_DEVICES | DevTOF1 }
 };
 
 #define MODE_COUNT (sizeof modes / sizeof modes[0])
@@ -317,23 +316,28 @@ typedef struct {
     float angle, rate, angleM2, rateM2, firstHalf, sigma;
 } GyroWindow;
 static GyroWindow gyroWindow;
-// V3.54: Nur im RAM. Nach Reset zuerst einen neuen InitTest verlangen.
-static float learnBiasRef;
-static bool learnBiasValid;
-static unsigned learnBiasRejects;
-static float rejectedBias, rejectedSigma;
-
-static bool CalibrateGyro(MPU6050_t *imu, float angle, uint32_t now)
+// V3.77: Gleicher Aufbau und gleiche Startwerte. Jeder Treibertyp
+// kennzeichnet hier genau ein Fahrzeug. Keine abweichenden Reifenmasse raten.
+// Montagekorrektur und Regler im Editor, Sensorbias nur aus dem InitTest.
+typedef struct {
+    LearnPitchParams params;
+    float bias, sigma, deflection, patch;
+    bool valid;
+} LearnVehicle;
+#define VEHICLE_DEFAULT { .params={.kp=LEARN_KP_DEFAULT,.kd=LEARN_KD_DEFAULT, \
+    .alpha=0.70f,.feedPercent=LEARN_FF_DEFAULT,.kv10=LEARN_KV10_DEFAULT}, \
+    .deflection=TIRE_DEFLECTION_MM,.patch=TIRE_PATCH_MM }
+static LearnVehicle vehicleTmc=VEHICLE_DEFAULT, vehicleAmis=VEHICLE_DEFAULT;
+static LearnVehicle *vehicle;
+static GyroWindow learnWindow;
+// Die Lernpruefung liefert nur einen Kandidaten. Erst nach bestaetigter
+// Hin- und Rueckbewegung darf er die MPU-Kalibrierung ersetzen.
+static bool MeasureGyroWindow(GyroWindow *w, MPU6050_t *imu, float angle, uint32_t now, bool strict)
 {
-    GyroWindow *w = &gyroWindow;
     float rate = imu->gyro[2];
-    // V3.23: Handlage im Lernmodus auf den montierten Rahmen beziehen.
-    // Rohe Einzelproben duerfen rauschen. Das Mittel bleibt auf +/-5 Grad begrenzt.
-    bool manual = BALA.TaskMode == M_LearnDistCtrl;
-    float origin = manual ? imu->pitchZero * 57.29578f : 0;
-    if (w->count && now - w->last > 60u) *w = (GyroWindow){0};
+    if (w->count && now - w->last > (strict ? 21u : 60u)) *w = (GyroWindow){0};
     if (!isfinite(rate) || fabsf(rate) > 12 || !isfinite(angle) ||
-        fabsf(angle - origin) > (manual ? 7.0f : 5.0f) || imu->accel_raw[0] >= 0)
+        fabsf(angle) > 5.0f || imu->accel_raw[0] >= 0)
     {
         *w = (GyroWindow){0};
         return false;
@@ -351,19 +355,17 @@ static bool CalibrateGyro(MPU6050_t *imu, float angle, uint32_t now)
     if (age < 500u) w->firstHalf = w->angle;
     if (age < 1000u) return false;
     w->sigma = sqrtf(fmaxf(0, w->rateM2 / w->count));
-    bool valid = w->count >= 100 && fabsf(w->angle - origin) <= (manual ? 5.0f : 3.0f) &&
-                 fabsf(w->rate) <= 8 && w->sigma <= 1.6f &&
-                 w->angleM2 <= 0.60f * 0.60f * w->count &&
-                 fabsf(w->firstHalf - w->angle) <= 0.25f;
-    // Bewegte Fenster verwerfen, bevor der MPU-Offset geaendert wird.
-    if (manual && (w->sigma>0.25f ||
-        (learnBiasValid && fabsf(w->rate-learnBiasRef)>0.30f))) {
-        ++learnBiasRejects;
-        rejectedBias=w->rate;
-        rejectedSigma=w->sigma;
-        valid=false;
-    }
+    bool valid = w->count >= 100 && fabsf(w->angle) <= (strict ? 5.0f : 3.0f) &&
+                 fabsf(w->rate) <= 8 && w->sigma <= (strict ? 0.60f : 1.6f) &&
+                 w->angleM2 <= (strict ? 0.09f : 0.36f) * w->count &&
+                 fabsf(w->firstHalf - w->angle) <= (strict ? 0.075f : 0.25f);
     if (!valid) { *w = (GyroWindow){0}; return false; }
+    return true;
+}
+static bool CalibrateGyro(MPU6050_t *imu, float angle, uint32_t now)
+{
+    GyroWindow *w=&gyroWindow;
+    if (!MeasureGyroWindow(w,imu,angle,now,false)) return false;
     imu->gyroOffset = w->rate;
     imu->gyroCalibrated = 1;
     // Bisherigen Integrationsfehler verwerfen, Montageoffset beibehalten.
@@ -656,6 +658,7 @@ int main(void)
             systickUpdateTimerList((uint32_t *)timerList, arraySize);
         }
 #endif
+        SeriesPump(); // V3.84: USART2 nur bei freiem Senderegister bedienen
         /* B1 returns to the existing menu only after startup has finished. */
         if (checkBlueButtom() && I2cCheckResult == 0)
         {
@@ -663,9 +666,9 @@ int main(void)
             // Bei Abbruch zuerst Motoren stoppen, dann Teilfahrt ausgeben.
             if (learn.resultPending)
                 LearnSendResult(&BALA);
-            else if (BALA.TaskMode==M_LearnDistCtrl && BALA.learnEditing && learnReplay)
+            else if (BALA.TaskMode==M_LearnDistCtrl && BALA.learnEditing)
             {
-                // V3.52: B1 im wieder geoeffneten Editor verwirft den
+                // V3.71: B1 im separaten Lerneditor verwirft den
                 // Entwurf und bietet im Lernmenue den letzten USB-Block an.
                 BALA.learnEditing=false;
                 tftFillScreen(tft_BLACK);
@@ -762,6 +765,16 @@ int main(void)
                     // V3.18: Vorpruefung und Abstandsvorschau vor automatischer Freigabe.
                     if (BALA.TaskMode == M_LearnDistCtrl)
                     {
+                        // Unbekannte oder gemischte Treiber nie dem anderen Fahrzeug zuordnen.
+                        unsigned ic=BALA.pStepL->icType.value;
+                        vehicle=ic==STEPPER_IC_TMC222 ? &vehicleTmc :
+                                ic==STEPPER_IC_AMIS30624 ? &vehicleAmis : NULL;
+                        if (!vehicle || ic!=BALA.pStepR->icType.value) {
+                            BalancerReturnToMenu(&BALA);
+                            break;
+                        }
+                        BALA.learnPitch=vehicle->params;
+                        initTestPassed=vehicle->valid;
                         LearnMenuOpen();
                         break;
                     }
@@ -862,8 +875,17 @@ int main(void)
                         bala.paramEdit(&BALA);
                         if (!BALA.learnEditing)
                         {
+                            // V3.78: Nach Montagekorrektur den InitTest wiederholen.
+                            if (vehicle->params.mountCdeg!=BALA.learnPitch.mountCdeg)
+                                initTestPassed=vehicle->valid=false;
+                            // V3.82: Gleiche Reglerparameter auch nach dem Editieren.
+                            // Einbaulage und ermittelter Gyro-Bias bleiben individuell.
+                            LearnVehicle *other=vehicle==&vehicleAmis ? &vehicleTmc : &vehicleAmis;
+                            int16_t mount=other->params.mountCdeg;
+                            other->params=vehicle->params=BALA.learnPitch;
+                            other->params.mountCdeg=mount;
                             tftFillScreen(tft_BLACK);
-                            LearnPrepare(&BALA);
+                            LearnMenuOpen();
                         }
                         break;
                     }

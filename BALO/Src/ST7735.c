@@ -1339,25 +1339,18 @@ void tftPrint(char *st, int x, int y, int deg)
 		{
 			tftRotateChar(*st++, x, y, i, deg);
 		}
-		if(lettercount>((tftGetWidth()/cfont.x_size)-1)) //check if max letters in one line is reached
-		{
-			xvalue=0; //if so set x to zero
-			lettercount=0;
-			yvalue=y+cfont.y_size;
-
-			if(yvalue>(tftGetHeight()-cfont.y_size)) // check if max letters on screen is reached
-			{
-				delayms(2000); // if so wait for 2s
-				tftFillScreen(tft_BLACK); // clear screen
-				y=0; // start at top left of new Page
-			}
-			else
-			{
-				y=yvalue; // else got to next line
-			}
-
-		}
-
+        // V3.85: Bei 20 Zeichen in der letzten Menuezeile ist der
+        // Text vollstaendig. Nur vor einem weiteren Zeichen umbrechen.
+        // Am unteren Rand abschneiden, nie warten oder das gesamte
+        // Display loeschen. Den Bildschirmwechsel steuert der Aufrufer.
+        if (i+1 < stl && lettercount >= tftGetWidth()/cfont.x_size)
+        {
+            yvalue=y+cfont.y_size;
+            if (yvalue+cfont.y_size > tftGetHeight()) break;
+            xvalue=0;
+            lettercount=0;
+            y=yvalue;
+        }
 	}
 }
 void tftPrintColor(char *st, int x, int y, uint16_t FontColor)
