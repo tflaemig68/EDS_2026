@@ -1,5 +1,6 @@
 /* V3.36: RAM-Aufzeichnung. Ausgabe erst nach beidseitigem Motorstopp. */
 #include <mcalRCC.h>
+#include <mcalDMAC.h>
 #include <stdarg.h>
 // V3.36: Ein Messwert pro Pitch-Takt. Nur der adressierte Motor
 // liefert Ist und Ziel. A ist der begrenzte Eingang des v-Integrators.
@@ -56,7 +57,7 @@ typedef struct {
     uint16_t share1000; // V3.61: Tatsaechlicher Faktor vor der PD-Addition
 } InnerRow;
 // Auch bei spaetestem Kippstart muss der komplette Nachlauf in den Log passen.
-enum { DRIVE_ROWS = 1660 };
+enum { DRIVE_ROWS = 1830 };
 _Static_assert(DRIVE_START_LIMIT_MS+LEARN_TIP_TIMEOUT_MS+PROFILE_MS+SETTLE_MS
                <= (DRIVE_ROWS-2)*7u, "Tip duration exceeds drive log");
 // V3.64: Je Fahrprobe ein Zustandsbyte im vorhandenen Puffer. Damit auch
@@ -120,6 +121,18 @@ static void LearnRecord(Balancer_t *b, bool pair)
     // V3.83: Im Positionsbetrieb ist der a-Integrator inaktiv. Kennung
     // ausserhalb +/-1500 ohne zusaetzlichen RAM pro Probe ablegen.
     if (b->leveling) r->a=30000+b->levelStep;
+    // V3.87: Direkte Reglerbeitraege vor dem gemeinsamen Begrenzer.
+    // Einzelprofil: P und D ersetzen die grob gerundeten Beschleunigungen.
+    // 0,001 mm/s fuer P und 0,01 mm/s fuer D (auch oberhalb 35 mm/s).
+    if (b->learnMechanics) {
+        r->p=lroundf(fmaxf(-32767,fminf(32767,m->p*1000/LEARN_INNER_K)));
+        r->d=lroundf(fmaxf(-32767,fminf(32767,m->d*100/LEARN_INNER_K)));
+        if (b->mechSeries) {
+            r->accAngle100=b->mechAppliedPct;
+            r->gyroAngle1000=r->p;
+            r->correction100=r->d;
+        }
+    }
     // Serie nutzt die beiden redundanten PD-Felder fuer Mittelwerte.
     if (b->mechSeries) {
         // Erstes Intervall auch fuer den spaeteren B1-Versand bewahren.
@@ -165,6 +178,55 @@ static void MpuRecord(uint32_t dt, float angle, float rate)
     };
 }
 
+// V3.87: Nur USART2_TX auf DMA1 Stream 6 Kanal 4. Kein globaler Reset,
+// keine IRQs, keine Aenderung an SPI, TFT oder anderen Streams.
+// Im Normalmodus gehoert ein Block bis TCIF6 ausschliesslich der DMA.
+static bool logFailed;
+static struct {
+    char buf[1024];
+    unsigned rd,wr,pending,peak;
+    uint32_t since;
+    bool active,error;
+} serialTx;
+
+static void LearnDmaStop(void)
+{
+    USART2->CR3 &= ~USART_CR3_DMAT;
+    DMA1_Stream6->CR &= ~DMA_SxCR_EN;
+    uint32_t start=measurementMs;
+    while (DMA1_Stream6->CR & DMA_SxCR_EN)
+        if (measurementMs-start>2u) { logFailed=true; return; }
+    DMA1->HIFCR=DMA_HIFCR_CTCIF6|DMA_HIFCR_CHTIF6|DMA_HIFCR_CTEIF6|
+                DMA_HIFCR_CDMEIF6|DMA_HIFCR_CFEIF6;
+    serialTx.pending=0;
+}
+
+static bool LearnDmaStart(const char *data,unsigned size)
+{
+    if (!size || (DMA1_Stream6->CR & DMA_SxCR_EN)) return false;
+    DMA1->HIFCR=DMA_HIFCR_CTCIF6|DMA_HIFCR_CHTIF6|DMA_HIFCR_CTEIF6|
+                DMA_HIFCR_CDMEIF6|DMA_HIFCR_CFEIF6;
+    DMA1_Stream6->M0AR=(uint32_t)data;
+    if (dmacSetNumData(DMA1_Stream6,size)!=DMAC_OK) return false;
+    serialTx.since=measurementMs;
+    serialTx.pending=size;
+    (void)USART2->SR; // TC vor dem ersten DMA-Schreibzugriff auf DR quittieren.
+    __DMB();
+    dmacEnableStream(DMA1_Stream6);
+    USART2->CR3|=USART_CR3_DMAT;
+    return true;
+}
+
+// 0 laeuft, 1 vollstaendig, -1 Fehler. Timeout abhaengig von Blocklaenge.
+static int LearnDmaPoll(void)
+{
+    uint32_t flags=DMA1->HISR;
+    if (flags & (DMA_HISR_TEIF6|DMA_HISR_DMEIF6)) return -1;
+    if ((flags & DMA_HISR_TCIF6) && !(DMA1_Stream6->CR & DMA_SxCR_EN))
+        return DMA1_Stream6->NDTR ? -1 : 1;
+    return measurementMs-serialTx.since>20u+serialTx.pending/10u ? -1 : 0;
+}
+
 // ST-LINK VCP am NUCLEO-F401RE. Nur PA2/TX belegen, PA3 bleibt frei.
 // Bei 16-fachem Oversampling ist BRR der gerundete APB1-Teiler.
 static void LearnSerialInit(void)
@@ -174,6 +236,14 @@ static void LearnSerialInit(void)
     gpioSelectPinMode(GPIOA, PIN2, ALTFUNC);
     RCC->APB1ENR |= RCC_APB1ENR_USART2EN;
     (void)RCC->APB1ENR;
+    logFailed=false;
+    dmacSelectDMAC(DMA1);
+    (void)RCC->AHB1ENR;
+    LearnDmaStop();
+    if (logFailed) return;
+    DMA1_Stream6->CR=(4u<<DMA_SxCR_CHSEL_Pos)|DMA_SxCR_MINC|DMA_SxCR_DIR_0;
+    DMA1_Stream6->FCR=0;
+    DMA1_Stream6->PAR=(uint32_t)&USART2->DR;
     USART2->CR1 = 0;
     USART2->CR2 = 0;
     USART2->CR3 = 0;
@@ -181,16 +251,6 @@ static void LearnSerialInit(void)
     USART2->CR1 = USART_CR1_TE | USART_CR1_UE;
 }
 
-// V3.84: Gemeinsamer serieller Sender fuer Einzeltests und Serie.
-// Keine DMA-Anforderung und kein Interrupt. TXE erlaubt genau ein Byte.
-static bool LearnTryByte(uint8_t byte)
-{
-    if (!(USART2->SR & USART_SR_TXE)) return false;
-    USART2->DR=byte;
-    return true;
-}
-
-static bool logFailed;
 // Bei gestoerter Peripherie nicht dauerhaft im Versand haengen.
 static void LearnLine(const char *format, ...)
 {
@@ -203,12 +263,14 @@ static void LearnLine(const char *format, ...)
     if (n < 0 || n >= (int)sizeof line - 2) { logFailed = true; return; }
     line[n++] = '\r';
     line[n++] = '\n';
-    uint32_t start = measurementMs;
-    for (int i = 0; i < n; ++i)
-    {
-        while (!LearnTryByte((uint8_t)line[i]))
-            if (measurementMs - start > 100u) { logFailed = true; return; }
-    }
+    // Einzelversand nach Motorstopp. Statischer Speicher bleibt auch
+    // bei einem abgebrochenen Transfer gueltig, kein DMA auf Stackdaten.
+    memcpy(serialTx.buf,line,n);
+    if (!LearnDmaStart(serialTx.buf,n)) { logFailed=true; return; }
+    int status;
+    do { status=LearnDmaPoll(); } while (!status);
+    if (status<0) { logFailed=true; LearnDmaStop(); }
+    else serialTx.pending=0;
 }
 
 static const char *LearnMotor(uint8_t type)
@@ -274,15 +336,6 @@ typedef struct {
 static StartRow startRows[START_CAPACITY];
 static unsigned startCount;
 
-// V3.84: Die Automatik puffert nur noch Text. Die Hauptschleife
-// bedient den gleichen USART2-Sender wie LearnLine ohne Wartezeit.
-// Ein kompletter blockierender Versand im Motorlauf stoert den 7-ms-Takt.
-static struct {
-    char buf[1024];
-    unsigned rd,wr;
-    uint32_t since;
-    bool active,error;
-} serialTx;
 static unsigned seriesRows, maxDt81, late81, minDt83, early83;
 static bool seriesDelivered;
 static int peak81[2];
@@ -290,10 +343,19 @@ static int peak81[2];
 static void SeriesPump(void)
 {
     if (!serialTx.active || serialTx.error || serialTx.rd==serialTx.wr) return;
-    if (LearnTryByte((uint8_t)serialTx.buf[serialTx.rd])) {
-        serialTx.rd=(serialTx.rd+1u)%sizeof serialTx.buf;
-        serialTx.since=measurementMs;
-    } else if (measurementMs-serialTx.since>100u) serialTx.error=true;
+    // Leseposition erst nach erfolgreichem Abschluss weiterschalten.
+    // Ueber den Ringumbruch hinweg zwei getrennte DMA-Auftraege starten.
+    unsigned size=sizeof serialTx.buf;
+    if (serialTx.pending) {
+        int status=LearnDmaPoll();
+        if (!status) return;
+        if (status<0) { serialTx.error=true; return; }
+        serialTx.rd=(serialTx.rd+serialTx.pending)%size;
+        serialTx.pending=0;
+        if (serialTx.rd==serialTx.wr) return;
+    }
+    unsigned n=(serialTx.wr>serialTx.rd ? serialTx.wr : size)-serialTx.rd;
+    if (!LearnDmaStart(serialTx.buf+serialTx.rd,n)) serialTx.error=true;
 }
 
 static void SeriesLine(const char *fmt,...)
@@ -308,21 +370,22 @@ static void SeriesLine(const char *fmt,...)
     if (!serialTx.active) { LearnLine("%s",line); return; } // Wiederholung im Stand
     SeriesPump();
     if (serialTx.error) return;
-    if (serialTx.rd==serialTx.wr) serialTx.since=measurementMs;
     unsigned size=sizeof serialTx.buf;
     if ((unsigned)n+2>(serialTx.rd+size-serialTx.wr-1)%size) { serialTx.error=true; return; }
     for (int i=0;i<n+2;i++) {
         serialTx.buf[serialTx.wr]=i<n ? line[i] : i==n ? '\r' : '\n';
         serialTx.wr=(serialTx.wr+1)%size;
     }
+    unsigned used=(serialTx.wr+size-serialTx.rd)%size;
+    if (used>serialTx.peak) serialTx.peak=used;
     SeriesPump();
 }
 
 static void SeriesOpen(void)
 {
     LearnSerialInit();
-    serialTx.rd=serialTx.wr=0;
-    serialTx.error=logFailed=false;
+    serialTx.peak=serialTx.rd=serialTx.wr=0;
+    serialTx.error=logFailed;
     serialTx.active=true;
 }
 
@@ -335,6 +398,8 @@ static void SeriesClose(void)
         if (measurementMs-start>150u) serialTx.error=true;
     }
     serialTx.active=false;
+    LearnDmaStop();
+    if (logFailed) serialTx.error=true;
 }
 
 static void SeriesBegin(void)
@@ -356,7 +421,7 @@ static void SeriesSample(const Balancer_t *b,unsigned i,unsigned j)
         if (dt>7) late81++;
         if (dt<7) early83++;
     }
-    // Maxima erst bei realer Freigabe aus den letzten 300 ms bestimmen.
+    // Maxima erst bei realer Freigabe aus den letzten 500 ms bestimmen.
     if (t && (t==first || t==second)) {
         int peak=0;
         for (unsigned k=i+1;k && t-logRows[k-1].ms<=MECH_LEVEL_MS;k--) {
@@ -366,9 +431,9 @@ static void SeriesSample(const Balancer_t *b,unsigned i,unsigned j)
         }
         if (t) peak81[t==second]=peak;
     }
-    // V3.82: Beide Fahrzeuge bis mindestens 100 ms nach Bremsende erfassen.
+    // V3.87: Freie Antwort bis vor die erneute Zentrierung senden.
     // V3.86: Auch die Antwort zwischen Zielschritten im MPU-Takt senden.
-    bool fast=(r->pitchLow>=2 && r->pitchLow<=4) || (first && t>=first && t-first<=420) || (second && t>=second && t-second<=420);
+    bool fast=(r->pitchLow>=2 && r->pitchLow<=4) || (first && t>=first && t-first<700) || (second && t>=second && t-second<700);
     char tail[64]=";;;";
     if (r->pair) {
         const LearnPair *q=&pairRows[j];
@@ -378,9 +443,9 @@ static void SeriesSample(const Balancer_t *b,unsigned i,unsigned j)
     } else if (i && !fast &&
                !(second && t>=second+MECH_TAIL_MS)) return;
     // Alternierende L/R-Positionen fuer die phasensynchrone Ableitung am PC.
-    SeriesLine("%u;%d;%d;%d;%d;%c;%d;%d;%d;%d;%s",t,r->pitch,r->gyro,r->v100,
+    SeriesLine("%u;%d;%d;%d;%d;%c;%d;%d;%d;%d;%d;%d;%d;%s",t,r->pitch,r->gyro,r->v100,
         r->pitchLow>=512 ? (int)r->pitchLow-1024 : (int)r->pitchLow,r->side?'R':'L',
-        r->actual,r->p,r->d,r->effective100,tail);
+        r->actual,r->p,r->d,r->effective100,r->gyroAngle1000,r->correction100,r->accAngle100,tail);
     ++seriesRows;
 }
 
@@ -392,12 +457,13 @@ static void SeriesEnd(const Balancer_t *b,const char *result)
 {
     unsigned first=zero.mechanicsMs,second=b->mechSecondMs ? first+b->mechSecondMs : 0;
     SeriesLine("%s %s %lu %u %c %u %u %u %lu %u %ld %ld %ld %u",SW_Version,
-        LearnMotor(b->pStepL->icType.value),(unsigned long)seriesId,b->mechSeries,'A'+b->mechProfile%3,first,second,b->mechBlocked,
+        LearnMotor(b->pStepL->icType.value),(unsigned long)seriesId,b->mechSeries,'A'+b->mechProfile,first,second,b->mechBlocked,
         (unsigned long)zero.angleStopMs,logCount,lroundf(vehicle->bias*1000),
         lroundf(b->learnPitch.kp),lroundf(b->learnPitch.kd),(unsigned)lroundf(pitchKipp*1000));
     SeriesLine("Ergebnis: %s",result);
-    SeriesLine("Null300 %d %d %u %u",peak81[0],peak81[1],maxDt81,late81);
+    SeriesLine("Null500 %d %d %u %u",peak81[0],peak81[1],maxDt81,late81);
     SeriesLine("Takt %u %u",minDt83,early83);
+    SeriesLine("DMA %u Serie %u Kd %u",serialTx.peak,b->mechTotal,b->mechKdPct);
     SeriesLine(LEVEL_STOP_DATA);
     for (unsigned i=0;i<2;i++) {
         const uint16_t *m=b->gateMs[i],*n=b->gateBreaks[i];
@@ -421,6 +487,7 @@ static void LearnWaitTx(void)
     uint32_t sentAt=measurementMs;
     while (!logFailed && !(USART2->SR & USART_SR_TC))
         if (measurementMs-sentAt>100u) logFailed=true;
+    LearnDmaStop();
     if (logFailed) setLED(RED);
 }
 
@@ -428,7 +495,7 @@ static void LearnWaitTx(void)
 static void LearnExport(const Balancer_t *b)
 {
     LearnSerialInit();
-    logFailed = false;
+    if (logFailed) return;
     if (b->learnMechanics && b->mechSeries) {
         LearnSeriesExport(b);
         LearnWaitTx();
@@ -449,9 +516,11 @@ static void LearnExport(const Balancer_t *b)
               initTestOnly ? "InitTest" : b->learnMechanics ? "Mechanik" : b->learnDrive ? "Fahrt" : "Stand",
               initTestOnly ? 0u : LearnDuration(b),(unsigned long)zero.quietMs,(unsigned long)zero.driveMs);
     if (zero.stopTime) LearnLine(LEVEL_STOP_DATA);
+    LearnLine("DMA USART2 | Freigabe %ld mGrad | Anlauf Kd %u",lroundf(1000*LEARN_TIP_RELEASE_DEG),
+              b->learnMechanics ? b->mechKdPct : 100u);
     if (b->learnMechanics)
         LearnLine("Mechanik ab %lu ms | Paar %c | M1 %u M2 %u ms | %u mm/s | Rampe %u ms | Plateau %u ms",
-                  (unsigned long)zero.mechanicsMs,'A'+b->mechProfile%3u,MECH_SLOT_MS,MECH_TAIL_MS,
+                  (unsigned long)zero.mechanicsMs,'A'+b->mechProfile,b->mechSecondMs ? b->mechSecondMs : MECH_SLOT_MS,MECH_TAIL_MS,
                   mechProfiles[b->mechProfile].peak,mechProfiles[b->mechProfile].ramp,mechProfiles[b->mechProfile].hold);
     if (b->learnMechanics) {
         // V3.78: Gate-Bits im sonst ungenutzten Feld VReg100 nur
@@ -469,7 +538,7 @@ static void LearnExport(const Balancer_t *b)
     // Rampenzeit, Spitze und Grenzen aus demselben Firmwarestand.
     LearnLine("Kippstart %lu ms | Grenze %ld um | Timeout %lu ms",(unsigned long)zero.tipMs,
               lroundf(1000*LEARN_TIP_MAX_MM),(unsigned long)LEARN_TIP_TIMEOUT_MS);
-    LearnLine("Impuls %ld um | %lu ms | Ziel %ld mGrad | Freigabe 500..1500 mGrad | Spitze %ld um/s",
+    LearnLine("Impuls %ld um | %lu ms | Ziel %ld mGrad | Fahranteil 500..1500 mGrad | Spitze %ld um/s",
               lroundf(1000*LEARN_TIP_PATH_MM),(unsigned long)LEARN_TIP_DURATION_MS,
               lroundf(1000*LEARN_TIP_TARGET_DEG),lroundf(1000*LEARN_TIP_VMAX_MM_S));
     // V3.66: Plateau separat senden, damit alte Dreiecke auswertbar bleiben.
@@ -601,7 +670,7 @@ static void LearnExport(const Balancer_t *b)
     }
     // V3.36: Nur bei einer neuen 49-ms-Messung die drei Zusatzwerte senden.
     LearnLine("CSV %u",logCount);
-    LearnLine("ms;dt;Pitch_mdeg;Gz100;Rad;Ist;Ziel;P;D;A;V100;S100;Limit;dV100;Korr100;Vorlauf100;GzD100;VRef100;Ruhig;Halt1;XSoll100;PitchSoll_mdeg;VFF100;VBal100;VKipp100;GyroPitch1000;AccPitch100;GzNotch100;GzEff100;VObs100;Innen;VRad100;VRadSoll100;VPD100;AV10;AFF10;Anteil1000;VKippGyro100;VAchseGyro100;KippPhase;DProzent;Vx100;Vtof100;Treffer[;TOF;Achse10;Weg100;XIst100;VReg100;VErr100;RadSum]");
+    LearnLine("ms;dt;Pitch_mdeg;Gz100;Rad;Ist;Ziel;%s;A;V100;S100;Limit;dV100;Korr100;Vorlauf100;GzD100;VRef100;Ruhig;Halt1;XSoll100;PitchSoll_mdeg;VFF100;VBal100;VKipp100;GyroPitch1000;AccPitch100;GzNotch100;GzEff100;VObs100;Innen;VRad100;VRadSoll100;VPD100;AV10;AFF10;Anteil1000;VKippGyro100;VAchseGyro100;KippPhase;DProzent;Vx100;Vtof100;Treffer[;TOF;Achse10;Weg100;XIst100;VReg100;VErr100;RadSum]",b->learnMechanics ? "VP1000;VD100" : "P;D");
     for (unsigned i=0,j=0,k=0;i<logCount && !logFailed;++i)
     {
         const LearnRow *r=&logRows[i];
@@ -624,8 +693,16 @@ static void LearnExport(const Balancer_t *b)
         long ff100=lroundf(v*ff*loop.share1000*0.001f);
         // Mechanik hat keinen Wegregler. VFF ist der eingespeiste
         // Geschwindigkeitsbefehl, VBal der verbleibende Anteil.
-        if (zero.mechanicsMs && r->ms>=zero.mechanicsMs)
-            ff100=lroundf(100*LearnMechanicsSpeed(b->mechProfile,r->ms-zero.mechanicsMs));
+        unsigned kdPct=100;
+        if (zero.mechanicsMs && r->ms>=zero.mechanicsMs) {
+            unsigned age=r->ms-zero.mechanicsMs;
+            if (b->mechSecondMs && age>=b->mechSecondMs)
+                age=MECH_SLOT_MS+(age-b->mechSecondMs);
+            else if (age>=MECH_SLOT_MS) age=MECH_SLOT_MS-1;
+            ff100=lroundf(100*LearnMechanicsSpeed(b->mechProfile,age));
+            MechProfile m=mechProfiles[b->mechProfile];
+            if (age%MECH_SLOT_MS && age%MECH_SLOT_MS<m.ramp+m.hold) kdPct=b->mechKdPct;
+        }
         // Diagnose erst beim Export: Radtempo plus Gyro vor der Sperre.
         // Wegen unterschiedlicher Messalter nicht in den Kreis einspeisen.
         long tilt100=active ? lroundf(WHEEL_RADIUS_MM*r->gyroD100*0.01745329252f) : 0;
@@ -644,10 +721,10 @@ static void LearnExport(const Balancer_t *b)
         LearnLine("%u;%u;%d;%d;%c;%d;%d;%d;%d;%d;%d;%d;%u;%d;%d;%ld;%d;%ld;%u;%u;%ld;%d;%ld;%ld;%ld;%d;%d;%d;%d;%d;%u;%d;%d;%d;%d;%d;%u;%ld;%ld;%u;%u;%d;%d;%d%s",
                   r->ms,i ? r->ms-logRows[i-1].ms : 7,r->pitch,r->gyro,r->side?'R':'L',r->actual,r->actual+r->lead,
                   r->p,r->d,hold>=2 ? 0 : r->a,r->v100,r->pos100,r->limits,r->v100-(i ? logRows[i-1].v100 : 0),r->correction100,(long)r->rawLead100,r->gyroD100,lroundf(v*100),r->quiet,hold,lroundf(x*100),ref,ff100,r->v100-ff100-tip100,tip100,r->gyroAngle1000,r->accAngle100,r->notch100,r->effective100,r->speed100,(unsigned)active,
-                  loop.wheel100,loop.ref100,loop.pitchV100,loop.speedA10,loop.feedA10,(unsigned)loop.share1000,tilt100,loop.wheel100+tilt100,state,state==2 ? LEARN_TIP_D_PCT : 100u,vx,vt,hits,extra);
+                  loop.wheel100,loop.ref100,loop.pitchV100,loop.speedA10,loop.feedA10,(unsigned)loop.share1000,tilt100,loop.wheel100+tilt100,state,state==2 ? LEARN_TIP_D_PCT : kdPct,vx,vt,hits,extra);
     }
     LearnLine("END BALi %u", logCount);
-    // V3.52: TXE bedeutet nur freies Datenregister. Erst TC bestaetigt
+    // V3.87: Nach dem letzten DMA-Block bestaetigt erst USART-TC
     // das letzte Stopbit. PA2 ist nur TX, keine Empfangsquittung vom PC.
     LearnWaitTx();
 }

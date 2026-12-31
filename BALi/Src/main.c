@@ -658,7 +658,7 @@ int main(void)
             systickUpdateTimerList((uint32_t *)timerList, arraySize);
         }
 #endif
-        SeriesPump(); // V3.84: USART2 nur bei freiem Senderegister bedienen
+        SeriesPump(); // V3.87: USART2-DMA ohne Warten auf den Blockabschluss bedienen
         /* B1 returns to the existing menu only after startup has finished. */
         if (checkBlueButtom() && I2cCheckResult == 0)
         {

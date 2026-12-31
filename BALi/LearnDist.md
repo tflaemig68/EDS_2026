@@ -9,6 +9,26 @@
 
 Die Daten liegen unter `BALi\Messdaten\LearnDist_Datum_Uhrzeit_Millisekunden`. Die TXT-Datei enthält Diagnose und Parametersätze, die CSV-Datei enthält die Zeitreihe mit Semikolon und Dezimalkomma. Die Versuchsnummer verbindet beide Dateien. Die automatische Zwischenablage lässt sich mit `-NoClipboard` abschalten.
 
+## V3.87 - dyn.MassVert, Zentrierung und DMA
+
+Vor der ersten Serie das Fahrzeug sichern und die Aufzeichnung starten. Zuerst Stand 15 s und ein Einzelpaar mit 100 % testen. Die automatische Zentrierung korrigiert bis zu 6 s lang. Der Mindestabstand beträgt 98 ms, unter 0,5° sind es 147 ms. Die Prognose über 98 ms unterdrückt Schritte, wenn die laufende Bewegung bereits zum Ziel führt. Die Freigabe erfordert 500 ms innerhalb ±0,20°, mit höchstens 3°/s und 2 mm/s im 98-ms-Mittel und maximal 24°/s am gefilterten Gyro. Beide Räder müssen ihr Ziel erreicht haben.
+
+Im Menü **dyn.MassVert** lässt sich nach dem Einzelprofil der Kd-Anteil für den Anlauf wählen. **Serie ABC x3** wiederholt A bis C dreimal bei vollem Kd. **A-E Kd 100/75/50** fährt zuerst A bis E mit 100 %, danach mit 75 % und schließlich mit 50 %. Jedes Profil umfasst zwei entgegengesetzte Impulse. Der Faktor gilt für Beschleunigung und Plateau. Ab Bremsbeginn gilt wieder der eingestellte Kd. Die gespeicherten Werte bleiben unverändert.
+
+| Profil | Anfahr- und Bremszeit jeweils | Plateau | Sollweg je Impuls bei 12 mm/s |
+|---|---:|---:|---:|
+| A | 100 ms | 0 ms | 1,20 mm |
+| B | 100 ms | 60 ms | 1,92 mm |
+| C | 160 ms | 0 ms | 1,92 mm |
+| D | 160 ms | 80 ms | 2,88 mm |
+| E | 160 ms | 160 ms | 3,84 mm |
+
+Die Sollwege sind die Flächen unter den Geschwindigkeitsprofilen. Für die tatsächliche Bewegung Radweg, pitchkorrigierten Achsweg und TOF gemeinsam prüfen. Die ersten 700 ms ab M1 bleiben ohne erneute Zentrierschritte. M2 erhält eine eigene Freigabe nach frühestens 1,2 s und spätestens 6,8 s ab M1. Der Nachlauf beträgt 1,1 s. Fehlende Freigaben als solche auswerten.
+
+Die Serie sendet über USART2 mit 115200 Baud, 8N1 und DMA. Einzeltests senden nach Motorstopp. Bei Serien die maximale Ringbelegung und die Anzahl der MPU-Intervalle über 7 ms prüfen. Die Datei `Mechanik_<IC>_<Serie>.csv` vergleicht M1 und M2 getrennt. Sie enthält unter anderem P- und D-Effektivwerte vor Begrenzung, D-Integral, Gegenneigung, Überschwingen und Abklingzeit. Leere Felder bedeuten fehlende Auswertbarkeit. Eine Wiederholung der Übertragung ersetzt die Einträge desselben Paars.
+
+Beim separaten Rückwärtsfahrtest können zwei aufeinanderfolgende Proben bei höchstens −6° und negativer Drehrate mit aktueller Objekterkennung die Fahrt freigeben. Bis zur bestätigten Translation bleibt die Rückwärtsneigung vorgegeben. Bei −10° wird die Profilanregung gesperrt. Die rückwärtige Abschaltgrenze bleibt bei −12°.
+
 ## V3.86 - Stand 15 s und automatische Ausrichtung
 
 Nach der Anlauframpe gelten 4 s aktive Zentrierung. Ein gemeinsamer Mikroschritt ist fruehestens nach 98 ms erlaubt, wenn beide ICs ihr Ziel melden und der effektive Gyrowert mindestens 14 ms innerhalb +/-3 Grad/s liegt. Die zweite Seite folgt nach einem Regeltakt. Das Ziel bleibt anschliessend fest. Fuer die Freigabe gelten weiterhin +/-0,20 Grad und 300 ms Ruhe. Die Standprobe dauert inklusive Ausrichtung 15 s, das Abfangfenster endet nach 6,2 s.

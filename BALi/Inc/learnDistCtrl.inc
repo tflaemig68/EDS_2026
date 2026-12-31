@@ -12,8 +12,8 @@ enum { AXES = sizeof axes / sizeof axes[0],
        // V3.43: Reale Messzeit bestimmt das Ende, Reserve fuer kurze Starttakte.
        // V3.50: 2 Grad fuer 250 ms, danach weiterhin 1,5 s Ruhepruefung.
        // 100 ms Taktreserve, volles Fahrprofil und mind. 200 ms Nachlauf.
-       DRIVE_START_LIMIT_MS = 5800,
-       CATCH_LIMIT_MS = 6200, CATCH_HOLD_MS = 250, CATCH_ANGLE_CDEG = 500,
+       DRIVE_START_LIMIT_MS = 6900,
+       CATCH_LIMIT_MS = 8000, CATCH_HOLD_MS = 250, CATCH_ANGLE_CDEG = 500,
        DIAG_COUNT = 2160, STAND_MS = 15000, PROFILE_MS = LEARN_PROFILE_MS,
        SETTLE_MS = 3500, DRIVE_MIN_MS = 3000 };
 _Static_assert(DRIVE_START_LIMIT_MS+MECH_SLOT_MS+MECH_TAIL_MS<=STAND_MS,"Mechanics duration");
@@ -79,14 +79,11 @@ static struct {
 // V3.52: Nach spaeter Freigabe weder die Rampe noch den Nachlauf kuerzen.
 static unsigned LearnDuration(const Balancer_t *b)
 {
-    // V3.80: Jedes Paar hat seinen eigenen Puffer und vollen Nachlauf.
-    _Static_assert(MECH_SERIES_START_MS+MECH_SLOT_MS+MECH_TAIL_MS+MECH_WAIT_MS<STAND_MS,"Series log");
-    if (b->learnMechanics && b->mechSeries)
+    // V3.87: Jedes Paar hat seinen eigenen Puffer und vollen Nachlauf.
+    _Static_assert(MECH_SERIES_START_MS+MECH_SLOT_MS+MECH_TAIL_MS<STAND_MS,"Series log");
+    if (b->learnMechanics)
         return (zero.mechanicsMs ? zero.mechanicsMs : MECH_SERIES_START_MS)+MECH_TAIL_MS+
-               (b->mechSecondMs ? b->mechSecondMs : MECH_SLOT_MS+MECH_WAIT_MS);
-    // V3.77: Einzelpaar statt Sammelversuch. Nach dem zweiten
-    // Nachlauf stoppen und direkt auswerten, auch bei spaeter Freigabe.
-    if (b->learnMechanics) return (zero.mechanicsMs ? zero.mechanicsMs : DRIVE_START_LIMIT_MS)+MECH_SLOT_MS+MECH_TAIL_MS;
+               (b->mechSecondMs ? b->mechSecondMs : MECH_SLOT_MS);
     if (!b->learnDrive) return STAND_MS;
     return (zero.driveMs ? zero.driveMs : DRIVE_MIN_MS)+PROFILE_MS+SETTLE_MS;
 }
@@ -131,7 +128,8 @@ static void LearnDisplay(const char *name, const char *text, int y)
 // Ein neuer Test widerruft die Freigabe sofort, auch bei B1-Abbruch.
 static bool initTestPassed, initTestOnly, learnMenuOpen;
 static int learnChoice;
-static bool choosePair;
+static bool choosePair,chooseKd;
+static uint8_t pendingProfile;
 static bool learnReplay;
 // Nur ein erfolgreicher Erstversand darf den naechsten Start vorbereiten.
 // Wiederholversand oder ein Abbruch duerfen keine Bewegung ausloesen.
@@ -278,9 +276,9 @@ static const char *LearnWatch(Balancer_t *b, uint32_t ms)
         if (zero.tipMs) {
             uint32_t t=logRows[i].ms;
             if (t<=zero.tipMs) x-=zero.tipStartDeg;
-            else if (!zero.catchMs || t<zero.catchMs) {
+            else if (!zero.catchMs || t<zero.catchMs || (t==zero.driveMs && t==zero.catchMs)) {
                 unsigned duration=zero.catchMs ? zero.catchMs-zero.tipMs : LEARN_TIP_DURATION_MS;
-                x-=zero.tipStartDeg+(LEARN_TIP_TARGET_DEG-zero.tipStartDeg)*(t-zero.tipMs)/duration;
+                x-=zero.tipStartDeg+(LEARN_TIP_RELEASE_DEG-zero.tipStartDeg)*(t-zero.tipMs)/duration;
             } else x-=LearnLoggedRef(i)*0.001f;
         }
         for (unsigned k=0;k<2;++k)
@@ -316,6 +314,7 @@ static const char *LearnWatch(Balancer_t *b, uint32_t ms)
     // Jetzt den vollen relativen Fahrweg in beiden Richtungen reservieren.
     if (b->learnMechanics && !zero.mechanicsMs && ms>=DRIVE_MIN_MS &&
         logRows[logCount-1].pair) {
+        if (ms>MECH_SERIES_START_MS) return "Startzeit vorbei";
         const float reserve=MECH_ABS_MM-MECH_REL_MM;
         unsigned mask=zero.quiet ? 0u : BLOCK_REST;
         if (fabsf(b->prevPosL*STEP_MM)>reserve) mask|=BLOCK_LEFT;
@@ -346,7 +345,7 @@ static const char *LearnWatch(Balancer_t *b, uint32_t ms)
         }
     }
     // Nur ein aktuelles ruhiges Fenster darf die Fahrt ausloesen.
-    // V3.50: Start zwischen 3 und 5,8 s nach Motorfreigabe.
+    // V3.50: Start zwischen 3 und 6,9 s nach Motorfreigabe.
     if (b->learnDrive && !zero.tipMs && ms>=DRIVE_MIN_MS && logRows[logCount-1].pair)
     {
         if (ms>DRIVE_START_LIMIT_MS) return "Nicht stabil";
@@ -381,13 +380,16 @@ static const char *LearnConfirmTip(Balancer_t *b, uint32_t ms)
     float deg=b->pIMU->pitch*57.29578f;
     if (b->learnTipCaught && !zero.catchMs) zero.catchMs=ms;
     if (ms-zero.tipMs>LEARN_TIP_TIMEOUT_MS) return "Neigung fehlt";
-    // V3.64: Zwei absolute Winkel- und Gyroproben bestaetigen die
-    // Rueckwaertskippung. Der Fangregler wirkt bereits ab der ersten.
-    if (deg<=LEARN_TIP_TARGET_DEG && b->learnGyroD<=-0.50f)
+    // V3.87: Zwei aufeinanderfolgende Proben unter -6 Grad plus
+    // negative Drehrate. Die separate Fangwache bleibt bei -10 Grad.
+    if (deg>LEARN_TIP_TARGET_DEG && deg<=LEARN_TIP_RELEASE_DEG && b->learnGyroD<=-0.50f)
         ++zero.confirmations;
     else zero.confirmations=0;
     if (zero.confirmations>=2 && b->followingObject && !b->pTOF->TOF_measuringage &&
         measurementMs-learn.startSampleMs<=60u) {
+        // V3.87: Bereits bei -6 Grad den Vorimpuls beenden. Die
+        // Fanggrenze -10 und die Abschaltung -12 bleiben eigenstaendig.
+        if (!zero.catchMs) zero.catchMs=ms; // Freigabeprobe gehoert noch zum Impuls.
         b->learnTipActive=false;
         zero.driveMs=ms;
         b->learnProfileStart=learn.started+ms;
@@ -443,12 +445,13 @@ static void LearnSendResult(Balancer_t *b)
 // V3.75: Erst nach Motorstopp die letzten 200 ms vor und am Ende
 // jedes Profils vergleichen. Das Radpaar misst relativ zum Chassis.
 // Erst die Pitchkorrektur und ein festes TOF-Ziel belegen Translation.
-static unsigned LearnMechanicsProof(void)
+static unsigned LearnMechanicsProof(const Balancer_t *b)
 {
     if (!zero.mechanicsMs || !logCount) return 0;
     unsigned mask=0;
     for (unsigned slot=0;slot<MECH_COUNT;++slot) {
-        unsigned begin=zero.mechanicsMs+slot*MECH_SLOT_MS, end=begin+700u; // V3.86: Nur freie Antwort vor der Zentrierung.
+        if (slot && !b->mechSecondMs) break;
+        unsigned begin=zero.mechanicsMs+slot*b->mechSecondMs, end=begin+700u; // V3.86: Nur freie Antwort vor der Zentrierung.
         if (logRows[logCount-1].ms+21u<end) break;
         unsigned n[2]={0};
         float x[2]={0},tof[2]={0},wheel[2]={0};
@@ -500,9 +503,9 @@ static void LearnFinish(Balancer_t *b, const char *message)
     b->pIMU->pitchFilt = b->ParamValue[a_GyAc];
     if (learn.running) LearnCheckDrivers(b);
     if (b->learnMechanics && zero.mechanicsMs) {
-        // V3.82: Beide Fahrzeuge bleiben mit der Sollflaeche unter
-        // 3 mm. Der Translationsnachweis bleibt eine separate Diagnose.
-        zero.mechMask=b->mechSeries ? 0 : LearnMechanicsProof();
+        // V3.87: E fordert 3,84 mm. Erst die unabhaengige TOF-Messung
+        // und der korrigierte Achsweg koennen Translation bestaetigen.
+        zero.mechMask=b->mechSeries ? 0 : LearnMechanicsProof(b);
         if (!strcmp(message,"Mechanik beendet")) message="Impulse beendet";
     }
     learn.running = false;
@@ -584,7 +587,9 @@ static void SeriesNextPair(Balancer_t *b,const char *reason)
     SeriesEnd(b,reason);
     b->mechSeries++;
     // V3.82: A, B, C verwenden auf beiden Fahrzeugen dieselbe Tabelle.
-    b->mechProfile=(b->mechSeries-1u)%3u;
+    unsigned width=b->mechTotal==15 ? 5u : 3u;
+    b->mechProfile=(b->mechSeries-1u)%width;
+    b->mechKdPct=width==5 ? 100u-25u*((b->mechSeries-1u)/width) : 100u;
     b->mechanicsActive=false;
     SeriesResetGate(b);
     zero.mechanicsMs=zero.caughtSince=zero.stableSince=zero.quietMs=0;
@@ -650,10 +655,10 @@ static void LearnPrepare(Balancer_t *b)
         (void)TOF_read_distance_task(b->pTOF);
     }
     if (!initTestOnly)
-        LearnDisplay("Null","Auto 4s +/-0.2 Grad",64);
+        LearnDisplay("Null","Auto 6s +/-0.2 Grad",64);
     if (b->mechSeries) {
         char label[22];
-        snprintf(label,sizeof label,"Serie %u/9 Paar %c",b->mechSeries,'A'+b->mechProfile%3);
+        snprintf(label,sizeof label,"%u/%u %c D%u%%",b->mechSeries,b->mechTotal,'A'+b->mechProfile,b->mechKdPct);
         LearnDisplay("Serie",label,0);
     }
     LearnDisplay("Abbruch", "B1: Abbruch", 96);
@@ -817,7 +822,7 @@ enum { LM_INIT, LM_PARAMS, LM_STAND, LM_MECH, LM_DRIVE, LM_USB, LM_BACK };
 static int LearnY(int i) { return 12+12*i; }
 static void LearnMenuOpen(void)
 {
-    choosePair=false;
+    chooseKd=choosePair=false;
     learnMenuOpen=true;
     learnChoice=-1;
     setRotaryPosition(0);
@@ -845,7 +850,7 @@ static void LearnMenuOpen(void)
 
 static void LearnMenuTick(Balancer_t *b)
 {
-    int count=choosePair ? 5 : (learnReplay ? LM_BACK+1 : LM_BACK);
+    int count=choosePair ? (chooseKd ? 4 : 8) : (learnReplay ? LM_BACK+1 : LM_BACK);
     int choice=(getRotaryPosition()%count+count)%count;
     if (learnChoice!=choice) {
         if (learnChoice>=0) tftPrint(" ",0,LearnY(learnChoice),0);
@@ -853,32 +858,49 @@ static void LearnMenuTick(Balancer_t *b)
         learnChoice=choice;
     }
     if (!getRotaryPushButton()) return;
-    // V3.77: Erst der Druck auf A, B oder C startet die Standprobe.
+    // V3.87: Beim Einzelprofil folgt nach A..E die Kd-Auswahl.
     // Zurueck veraendert weder Profil noch Daten fuer USB erneut.
     if (choosePair) {
         choosePair=false;
         tftFillScreen(tft_BLACK);
         if (choice==count-1) { LearnMenuOpen(); return; }
-        b->mechSeries=choice==3 ? 1 : 0;
-        if (b->mechSeries) { seriesId=measurementMs; choice=0; }
-        b->mechProfile=choice;
+        // V3.87: Einzelversuche erlauben die reduzierte Daempfung vor
+        // einer Serie zu pruefen. Erst bei Start die Replay-Daten ersetzen.
+        if (!chooseKd && choice<5) {
+            pendingProfile=choice;
+            choosePair=chooseKd=true;
+            learnChoice=-1;
+            setRotaryPosition(0);
+            tftPrint("Anlauf Kd 100%",12,LearnY(0),0);
+            tftPrint("Anlauf Kd 75%",12,LearnY(1),0);
+            tftPrint("Anlauf Kd 50%",12,LearnY(2),0);
+            tftPrint("Zurueck",12,LearnY(3),0);
+            return;
+        }
+        b->mechTotal=chooseKd ? 0 : (choice==5 ? 9 : 15);
+        b->mechSeries=b->mechTotal ? 1 : 0;
+        b->mechKdPct=chooseKd ? 100-25*choice : 100;
+        b->mechProfile=chooseKd ? pendingProfile : 0;
+        chooseKd=false;
+        if (b->mechSeries) seriesId=measurementMs;
         choice=LM_MECH;
         count=LM_BACK+1;
     } else if (choice==LM_MECH && initTestPassed) {
+        chooseKd=false;
         choosePair=true;
         learnChoice=-1;
         setRotaryPosition(0);
         tftFillScreen(tft_BLACK);
         // Dieselbe Tabelle fuer TFT, Fahrbefehl und USB verwenden.
-        for (unsigned i=0;i<3;i++) {
+        for (unsigned i=0;i<5;i++) {
             MechProfile m=mechProfiles[i];
             char label[24];
             snprintf(label,sizeof label,"%c %u/%u %umm/s",'A'+i,m.ramp,m.hold,m.peak);
             tftPrint(label,8,LearnY(i),0);
         }
-        tftPrint("Serie ABC x3",16,LearnY(3),0);
-        tftPrint("Zurueck",16,LearnY(4),0);
-        tftPrint("Rampe/Plateau ms",0,84,0);
+        tftPrint("Serie ABC x3",12,LearnY(5),0);
+        tftPrint("A-E Kd 100/75/50",12,LearnY(6),0);
+        tftPrint("Zurueck",12,LearnY(7),0);
         return;
     }
     // Parameter duerfen auch vor dem InitTest bearbeitet werden.
@@ -1172,6 +1194,7 @@ static void LearnTick(Balancer_t *b)
         setLED(BLUE);
         if (b->mechSeries) {
             SeriesOpen();
+            if (serialTx.error) { LearnFinish(b,"DMA Start"); return; }
             SeriesBegin();
         }
         logTrials = 1;
@@ -1193,7 +1216,7 @@ static void LearnTick(Balancer_t *b)
     {
         // Nur eine fehlende Ruhefreigabe darf uebersprungen werden.
         // Bei TOF-, Weg- oder Treiberfehlern bleibt der Schutzstopp aktiv.
-        if (b->mechSeries && b->mechSeries<9 && zero.windowChecked &&
+        if (b->mechSeries && b->mechSeries<b->mechTotal && zero.windowChecked &&
             !(zero.gateLast&(BLOCK_TOF|BLOCK_RANGE|BLOCK_LEFT|BLOCK_RIGHT|BLOCK_AXIS)) &&
             !serialTx.error) {
             SeriesNextPair(b,LearnGateReason(zero.gateLast));
@@ -1340,7 +1363,7 @@ static void LearnTick(Balancer_t *b)
         if (serialTx.error) { LearnFinish(b,"USART Fehler"); return; }
         if (complete || b->mechSkip) {
             const char *why=b->mechSkip ? "M2 nicht ruhig" : "Impulse beendet";
-            if (b->mechSeries<9 && zero.windowChecked && LearnCheckDrivers(b))
+            if (b->mechSeries<b->mechTotal && zero.windowChecked && LearnCheckDrivers(b))
                 SeriesNextPair(b,why);
             else LearnFinish(b,why);
             return;

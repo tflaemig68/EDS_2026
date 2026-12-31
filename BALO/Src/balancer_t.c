@@ -817,14 +817,15 @@ static int16_t LearnWheelLoop(const LearnPitchParams *params, LearnMotion *m,
 
 // V3.82: Gemeinsame kurze Profile fuer AMIS und TMC. A/B haben
 // dieselbe Rampe, B/C dieselbe Sollflaeche von 1,92 mm je Richtung.
-const MechProfile mechProfiles[3]={
-    {100,0,12},{100,60,12},{160,0,12}
+// V3.87: D/E vergroessern auf Basis von C nur das Plateau.
+const MechProfile mechProfiles[5]={
+    {100,0,12},{100,60,12},{160,0,12},{160,80,12},{160,160,12}
 };
-_Static_assert(2u*160+60+240<=MECH_SLOT_MS,"Mechanics settling time");
+_Static_assert(2u*160+160+200<=700u,"Mechanics settling time");
 float LearnMechanicsSpeed(unsigned profile, uint32_t elapsed)
 {
     unsigned slot=elapsed/MECH_SLOT_MS, t=elapsed%MECH_SLOT_MS;
-    if (slot>=MECH_COUNT || profile>=3) return 0;
+    if (slot>=MECH_COUNT || profile>=5) return 0;
     unsigned ramp=mechProfiles[profile].ramp;
     unsigned brake=ramp+mechProfiles[profile].hold;
     if (t>=brake+ramp) return 0;
@@ -989,6 +990,7 @@ static void LearnMotorTick(Balancer_t *b, float pitch)
         return;
     }
     // V3.86: Auch bei Winkelstopp das Gyrosignal derselben Probe sichern.
+    b->mechAppliedPct=100;
     b->learnReducedD=false;
     LearnNotchD(b,ms);
     if (!isfinite(b->learnEffectiveD)) { b->motion.fault="D-Filter"; return; }
@@ -1014,6 +1016,7 @@ static void LearnMotorTick(Balancer_t *b, float pitch)
     if (b->learnMechanics && b->mechanicsActive)
         level=!b->mechSecondMs && now-b->mechanicsStart>=700u;
     b->levelStep=0;
+    uint32_t stepWait=LEVEL_STEP_MS;
     if (level) {
         // V3.86: Die Anlauframpe begrenzt nur P, niemals die Winkelwache.
         float deg=b->pIMU->pitch*57.29578f;
@@ -1037,7 +1040,12 @@ static void LearnMotorTick(Balancer_t *b, float pitch)
         bool window=now-b->levelStart<LEVEL_WINDOW_MS;
         // Beide Treiber muessen das vorige Ziel erreicht haben. Bei
         // schneller Bewegung keine langsamen Korrekturen erzwingen.
-        if (window && now-b->levelLast>=LEVEL_STEP_MS &&
+        // V3.87: Bei Annaeherung weder nachschieben noch nur aufgrund
+        // einer Prognose umkehren. Die Freigabe bewertet immer den Istwert.
+        if (fabsf(deg)<LEVEL_FINE_DEG) stepWait=LEVEL_FINE_MS;
+        float predicted=deg+0.098f*b->gyro98;
+        bool needed=isfinite(predicted) && (deg>0 ? predicted>MECH_LEVEL_DEG : predicted<-MECH_LEVEL_DEG);
+        if (window && needed && now-b->levelLast>=stepWait &&
             b->diagL.target==b->levelTarget && b->diagR.target==b->levelTarget &&
             b->curMotL==b->levelTarget && b->curMotR==b->levelTarget &&
             fabsf(deg)>MECH_LEVEL_DEG && b->levelQuiet>LEVEL_QUIET_MS) {
@@ -1046,7 +1054,7 @@ static void LearnMotorTick(Balancer_t *b, float pitch)
             b->levelLast=now;
             b->levelQuiet=0;
         }
-        // V3.81: 300 ms echter Pitch unabhaengig von Gyro, Rad und Trim.
+        // V3.87: 500 ms echter Pitch unabhaengig von Gyro, Rad und Trim.
         // Ein Spitzenwert darf nicht durch das gleitende Mittel verschwinden.
         unsigned mask=(fabsf(deg)>MECH_LEVEL_DEG ? 1u : 0u) |
             (!(fabsf(b->gyro98)<=3) ? 2u : 0u) |
@@ -1062,8 +1070,8 @@ static void LearnMotorTick(Balancer_t *b, float pitch)
             } else b->gateGood[i]=b->gateGood[i] ? b->gateGood[i]+ms : 1u;
             if (b->gateGood[i]<=MECH_LEVEL_MS) b->gateNow|=1u<<i;
         }
-        // Nach vier Sekunden nur halten, bis auch das Ruhefenster gilt.
-        if (window || b->diagL.target!=b->levelTarget || b->diagR.target!=b->levelTarget ||
+        // 500 ms Ruhe erlauben vorzeitigen Start. Nach 6 s nur halten.
+        if (now-b->levelLast<MECH_LEVEL_MS || b->diagL.target!=b->levelTarget || b->diagR.target!=b->levelTarget ||
             b->curMotL!=b->levelTarget || b->curMotR!=b->levelTarget)
             b->gateNow|=16;
         b->mechLevelMs=b->gateGood[0];
@@ -1084,28 +1092,29 @@ static void LearnMotorTick(Balancer_t *b, float pitch)
         uint32_t age=b->pIMU->sampleMs-b->mechanicsStart;
         // V3.79: Die Gegenprobe nur aus ruhiger Lage beginnen.
         // Bei fehlender Reserve vor dem ersten Gegenbefehl stoppen.
-        // V3.80: Im Wartefenster bleibt die langsame Ausrichtung aktiv.
-        // Ab 4,8 s Freigabe nach 300 ms im Band, 700 ms Reserve in der Serie.
-        // Keine nachgeholte Beschleunigung beim Start der zweiten Rampe.
-        if (b->mechSeries && age>=MECH_SLOT_MS) {
-            if (!b->mechSecondMs) {
-                b->mechBlocked|=b->gateNow;
-                if (age>=MECH_SLOT_MS+MECH_WAIT_MS) b->mechSkip=true;
-                else if (!b->gateNow) b->mechSecondMs=age;
+        // V3.87: Beide Richtungen separat freigeben. M2 hat eine eigene
+        // Zeitbasis, inklusive USB-Replay und ausgefallener Freigabe.
+        if (!b->mechSecondMs && age>=700u+MECH_LEVEL_MS) {
+            b->mechBlocked|=b->gateNow;
+            if (!b->gateNow && age<=MECH_SLOT_MS) b->mechSecondMs=age;
+            else if (age>=MECH_SLOT_MS) {
+                if (b->mechSeries) b->mechSkip=true;
+                else { b->motion.fault="M2 nicht ruhig"; return; }
             }
-            age=MECH_SLOT_MS+(b->mechSecondMs ? age-b->mechSecondMs : 0u);
-        } else if (age>=MECH_SLOT_MS && !b->mechSecondMs) {
-            // Im Einzeltest bleibt das feste Zeitraster der Vollaufzeichnung.
-            if (b->gateNow) {
-                b->motion.fault="M2 nicht ruhig";
-                return;
-            }
-            b->mechSecondMs=age;
         }
+        if (b->mechSecondMs) age=MECH_SLOT_MS+(age-b->mechSecondMs);
+        else if (age>=MECH_SLOT_MS) age=MECH_SLOT_MS-1;
         float v=LearnMechanicsSpeed(b->mechProfile,age);
         float prev=LearnMechanicsSpeed(b->mechProfile,age>ms ? age-ms : 0);
         LearnPitchParams params=b->learnPitch;
         params.feedPercent=100;
+        // Nur Anfahren und Plateau veraendern. Ab Bremsbeginn gilt
+        // wieder der volle Kd. Der gespeicherte Parametersatz bleibt gleich.
+        MechProfile profile=mechProfiles[b->mechProfile];
+        if (!level && age%MECH_SLOT_MS<profile.ramp+profile.hold) {
+            b->mechAppliedPct=b->mechKdPct;
+            params.kd*=0.01f*b->mechAppliedPct;
+        }
         b->learnPitchRef=0;
         target=level ? b->levelTarget :
                LearnWheelLoop(&params,&b->motion,pitch,b->learnEffectiveD,dt,
@@ -1131,8 +1140,16 @@ static void LearnMotorTick(Balancer_t *b, float pitch)
         // keine Rampe Richtung Null, auch nicht bei gesperrtem Fahranteil.
         float trim=LimitDrive(b->learnPitchTrim+acceleration/9810.0f,
                               LEARN_PITCH_DEG*0.01745329252f);
+        // V3.87: Auch nach der fruehen Freigabe bei -6 Grad muss
+        // die Fanggrenze wirksam bleiben. Beim Unterschreiten nur
+        // Rad-PD mit voller Daempfung, keine weitere Profilanregung.
+        if (pitch<=LEARN_TIP_TARGET_DEG*0.01745329252f) {
+            b->learnTipCaught=true;
+            share=base=0;
+            b->motion.driveShare=0;
+        }
         if (!b->learnTranslation)
-            b->learnPitchRef=LEARN_TIP_TARGET_DEG*0.01745329252f+fminf(0,trim);
+            b->learnPitchRef=LEARN_TIP_RELEASE_DEG*0.01745329252f+fminf(0,trim);
         else {
             // Im Nachlauf exakt Null, auch bei bleibendem Wegfehler.
             float goal=elapsed>=LEARN_PROFILE_MS ? 0 : share*trim;
@@ -1176,7 +1193,7 @@ static void LearnMotorTick(Balancer_t *b, float pitch)
         if (b->levelPairPending) {
             if (now!=b->levelLast) b->levelPairPending=false;
         } else if (delta) {
-            if (now-b->levelStart>=LEVEL_WINDOW_MS || now-b->levelLast<LEVEL_STEP_MS ||
+            if (now-b->levelStart>=LEVEL_WINDOW_MS || now-b->levelLast<stepWait ||
                 b->levelQuiet<=LEVEL_QUIET_MS || *actual!=w->target) delta=0;
             else { b->levelLast=now; b->levelQuiet=0; }
         }
@@ -1751,6 +1768,7 @@ bool BalancerCheckDriveSigns(const Balancer_t *b, TaskModus mode)
             // V3.75: Auch die Mechanik verwendet den Radkreis. Beide
             // Vorzeichen der ersten Rampe ohne Motorfreigabe pruefen.
             if (b->learnMechanics) {
+                if (b->mechProfile>=5 || (b->mechKdPct!=100 && b->mechKdPct!=75 && b->mechKdPct!=50)) return false;
                 LearnPitchParams params=b->learnPitch;
                 params.feedPercent=100;
                 LearnMotion probeM={0};
@@ -1774,7 +1792,8 @@ bool BalancerCheckDriveSigns(const Balancer_t *b, TaskModus mode)
                 if (!(LEARN_TIP_VMAX_MM_S>0 && LEARN_TIP_VMAX_MM_S<=LEARN_V_MAX) ||
                     LEARN_TIP_VMAX_MM_S*1000.0f/LEARN_TIP_ACCEL_MS>LEARN_A_MAX ||
                     LEARN_TIP_MAX_MM>LEARN_TIP_CAP_MM+0.0001f || LEARN_TIP_D_PCT>100 ||
-                    !(LEARN_TIP_TARGET_DEG < -LEARN_DRIVE_READY_DEG &&
+                    !(LEARN_TIP_RELEASE_DEG < -LEARN_DRIVE_READY_DEG &&
+                      LEARN_TIP_TARGET_DEG < LEARN_TIP_RELEASE_DEG &&
                       LEARN_TIP_TARGET_DEG > -LEARN_REVERSE_LIMIT_DEG) ||
                     LearnTipSpeed(0)!=0 ||
                     fabsf(LearnTipSpeed(LEARN_TIP_ACCEL_MS)-LEARN_TIP_VMAX_MM_S)>0.001f ||

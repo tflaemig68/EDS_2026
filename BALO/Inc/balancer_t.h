@@ -35,7 +35,7 @@
  ******************************************************************************
  */
 
-#define SW_Version "Bala-V3.86"
+#define SW_Version "Bala-V3.87"
 
 // V3.17: Balancer 2026 Rev. 1.1, X nach vorn. Hebelarme ab Radachse,
 // Y ab Boden. Unbelastete Achshoehe 55 mm und Raddurchmesser laut Tabelle 110 mm.
@@ -350,7 +350,7 @@ struct Balancer {
     // aeussere Kaskade. Sollpitch [rad] wird im 7-ms-Takt gehalten.
     bool learnDrive;
     // V3.80: Nur die AMIS-Serie wartet auf eine ruhige Gegenprobe.
-    uint8_t mechSeries; // 1..9, sonst Einzeltest
+    uint8_t mechSeries, mechTotal, mechKdPct, mechAppliedPct; // V3.87: 9 Referenz- oder 15 Vergleichspaare
     uint16_t mechSecondMs; // relativ zum ersten Impuls
     // V3.81: Sperrzeiten und Unterbrechungen je Messrichtung und Kriterium.
     uint16_t gateMs[2][4], gateBreaks[2][4], gateGood[4];
@@ -366,7 +366,7 @@ struct Balancer {
     int16_t levelTarget;
     bool leveling, levelPairPending;
     int8_t levelStep; // je adressiertem Rad, 0 bedeutet halten
-    uint8_t mechProfile; // V3.82: 0..2 fuer beide Fahrzeuge (A/B/C)
+    uint8_t mechProfile; // A..E fuer beide Fahrzeuge
     // V3.78: Profilnull in echten IC-Schritten. Keine Zaehler zuruecksetzen.
     int16_t mechBase[2];
     float mechZero;
@@ -443,6 +443,8 @@ void BalancerBeginLearnEdit(Balancer_t *b);
 #define LEARN_TIP_HOLD_MS      300u
 #define LEARN_TIP_VMAX_MM_S    25.0f
 // V3.64: Absoluter MPU-Winkel, keine Differenz zur Handlage.
+// V3.87: Profilstart und Haltesoll getrennt von der Fanggrenze.
+#define LEARN_TIP_RELEASE_DEG (-6.0f)
 #define LEARN_TIP_TARGET_DEG   (-10.0f) // V3.67: Fanggrenze, absolut
 #define LEARN_TIP_D_PCT        25u
 #define LEARN_TIP_DURATION_MS  (2u * LEARN_TIP_ACCEL_MS + LEARN_TIP_HOLD_MS)
@@ -490,22 +492,24 @@ static inline bool LearnAngleStop(const Balancer_t *b, float pitch)
 #define LEARN_PROFILE_SPEED 25.0f
 // V3.77: Ein symmetrisches Paar je Start. Auch C hat >=240 ms Nachlauf.
 typedef struct { unsigned ramp, hold, peak; } MechProfile;
-extern const MechProfile mechProfiles[3];
+extern const MechProfile mechProfiles[5];
 // V3.86: Abklingen zwischen gemeinsamen Zielschritten abwarten.
-#define LEVEL_WINDOW_MS 4000u
+// V3.87: Langsamer nahe Null, Freigabe nach durchgehend ruhiger Lage.
+#define LEVEL_WINDOW_MS 6000u
+#define LEVEL_FINE_MS 147u
+#define LEVEL_FINE_DEG 0.50f
 #define LEVEL_STEP_MS 98u
 #define LEVEL_QUIET_DPS 3.0f
 #define LEVEL_QUIET_MS 14u
 #define LEVEL_OVER_MS 35u
 // Nur nach M1 erneut zentrieren. Nach M2 reicht der freie Nachlauf.
 #define MECH_SLOT_MS (700u + LEVEL_WINDOW_MS + 100u)
-#define MECH_TAIL_MS 1400u
+#define MECH_TAIL_MS 1100u
 #define MECH_COUNT 2u
-#define MECH_WAIT_MS 700u
 #define MECH_LEVEL_DEG 0.20f
-#define MECH_LEVEL_MS 300u
+#define MECH_LEVEL_MS 500u
 #define MECH_GYRO_PEAK 24.0f // Einzelspitze sperrt die Freigabe [Grad/s]
-#define MECH_SERIES_START_MS 7900u
+#define MECH_SERIES_START_MS 6900u
 float LearnMechanicsSpeed(unsigned profile, uint32_t elapsed);
 float LearnTipSpeed(uint32_t elapsed);
 float LearnProfile(uint32_t elapsed, float *path);
