@@ -19,7 +19,7 @@
 #define routeNumMax 2
 #define routeStepMax 5
 
-// EDS_2024, BALi V1.3b (409a9e4). Laufzeitdaten liegen in Balancer_t.
+// EDS_2024, BALi (409a9e4). Laufzeitdaten liegen in Balancer_t.
 // Spalten: Translation und Differenz rechts minus links in Mikroschritten.
 #define ROUTE_ROT_TOL 50
 static const int16_t route[routeNumMax][routeStepMax][2] =

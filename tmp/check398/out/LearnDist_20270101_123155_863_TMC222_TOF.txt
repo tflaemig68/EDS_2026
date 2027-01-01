@@ -1,0 +1,14 @@
+﻿Bala-V3.98 TMC222 TOF 180
+Ergebnis: TOF beendet
+Proben 180 | groesster Abstand 1049 ms
+Kalibrierung 9/9 | Fehler abs. Mittel 0 max 0 Grad | im Punkt max 49 ms
+Kalibrierung -10,00 Grad | Achse 159,00 mm | Fehler -1,00 mm | Sigma 0 mm
+Kalibrierung -7,50 Grad | Achse 159,25 mm | Fehler -0,75 mm | Sigma 0 mm
+Kalibrierung -5,00 Grad | Achse 159,50 mm | Fehler -0,50 mm | Sigma 0 mm
+Kalibrierung -2,50 Grad | Achse 159,75 mm | Fehler -0,25 mm | Sigma 0 mm
+Kalibrierung 0,00 Grad | Achse 160,00 mm | Fehler 0,00 mm | Sigma 0 mm
+Kalibrierung 2,50 Grad | Achse 160,25 mm | Fehler 0,25 mm | Sigma 0 mm
+Kalibrierung 5,00 Grad | Achse 160,50 mm | Fehler 0,50 mm | Sigma 0 mm
+Kalibrierung 7,50 Grad | Achse 160,75 mm | Fehler 0,75 mm | Sigma 0 mm
+Kalibrierung 10,00 Grad | Achse 161,00 mm | Fehler 1,00 mm | Sigma 0 mm
+WARNUNG Abweichung mindestens 1 mm. Geometrie pruefen.

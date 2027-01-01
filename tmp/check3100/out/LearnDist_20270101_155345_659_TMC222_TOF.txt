@@ -1,0 +1,7 @@
+﻿Bala-V3.99 TMC222 TOF 0
+Ergebnis: TOF Winkel
+Proben 0 | groesster Abstand 0 ms
+Kalibrierung Ende 6611 ms | Soll/Ist -10/-15.02 Grad | Spitze -15.02 Grad | L/R 120/121 Schritte
+Kalibrierung Pitch aus IC -13.4 Grad | MPU minus IC -1.62 Grad
+Kalibrierung letzter TOF 6590 ms | Pitch -14.9 Grad | Achse 153.812 mm
+WARNUNG Teilmessung ohne Freigabe zur Identifikation.

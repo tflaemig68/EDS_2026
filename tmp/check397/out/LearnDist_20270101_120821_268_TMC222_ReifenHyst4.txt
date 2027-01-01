@@ -1,0 +1,25 @@
+﻿Bala-V3.97 TMC222 ReifenHyst 4
+Ergebnis: Reifen beendet
+Reifen 3078 frische Proben | Luecken >70 ms 0
+Kalibrierung -10..10 Grad in um | 0 0 0 0 0 0 0 0 0
+Reifen Zyklus 1 | Schwelle 3 mm
+Reifen 1/2 | TOF zuerst 1.5 | bestaetigter Beginn 1.5 Grad
+Reifen Halt 3 Grad | Drift 0 mm
+Reifen 1/3 | TOF zuerst 1.482 | bestaetigter Beginn 1.482 Grad
+Reifen Halt -3 Grad | Drift 0 mm
+Reifen 1/4 | TOF zuerst -1.5 | bestaetigter Beginn -1.5 Grad
+Reifen Zweigabstand | Mittel 0.04 mm | 13 Winkelklassen
+Reifen Zyklus 2 | Schwelle 3 mm
+Reifen 2/2 | TOF zuerst 1.52 | bestaetigter Beginn 1.52 Grad
+Reifen Halt 5 Grad | Drift 0 mm
+Reifen 2/3 | TOF zuerst 3.48 | bestaetigter Beginn 3.48 Grad
+Reifen Halt -5 Grad | Drift 0 mm
+Reifen 2/4 | TOF zuerst -3.48 | bestaetigter Beginn -3.48 Grad
+Reifen Zweigabstand | Mittel 0.02 mm | 21 Winkelklassen
+Reifen Zyklus 3 | Schwelle 3 mm
+Reifen 3/2 | TOF zuerst 1.517 | bestaetigter Beginn 1.517 Grad
+Reifen Halt 7 Grad | Drift 0 mm
+Reifen 3/3 | TOF zuerst 5.48 | bestaetigter Beginn 5.48 Grad
+Reifen Halt -7 Grad | Drift 0 mm
+Reifen 3/4 | TOF zuerst -5.483 | bestaetigter Beginn -5.483 Grad
+Reifen Zweigabstand | Mittel 0.02 mm | 29 Winkelklassen

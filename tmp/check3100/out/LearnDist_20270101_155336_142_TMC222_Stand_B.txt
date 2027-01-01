@@ -1,0 +1,79 @@
+﻿Bala-V3.100 LearnDistCtrl | Motor L/R TMC222/TMC222
+Ergebnis: Standtest beendet
+Versuche: 1 | Messwerte: 105 | Takt: 7 ms
+Zentrierstop 742 1250 25100 25400 24500 35
+Profil Stand | Dauer 15000 ms | Ruhig ab 3825 ms | Fahrt ab 0 ms
+Referenz horizontal 75 +/- 10 mm ab TOF
+Kippstart 0 ms | Grenze 10000 um | Timeout 710 ms
+Impuls 9500 um | 460 ms | Ziel -10000 mGrad | Freigabe 500..1500 mGrad | Spitze 25000 um/s
+Translation ab 0 ms | Timeout 0 ms | Aufrichten 18000 mGrad/s
+Kippplateau 300 ms
+Kipp-D 25 Prozent | Abfangen 100 Prozent | Grundgrenze +/- 10000 mGrad
+Gyro [mdeg/s] Referenz -1303 | vorhanden 1 | MPU kalibriert 1
+Treiber L TMC222 | IRun 15 | IHold 7 | Vmax 0 | Vmin 1 | Acc 4 | Step 3 | PWM 0
+Treiber R TMC222 | IRun 15 | IHold 7 | Vmax 0 | Vmin 1 | Acc 4 | Step 3 | PWM 0
+Fahrzeug TMC222 | Bias -1303 | Sigma 348 | gueltig 1 | Montage cGrad 0
+D-Filter Alpha100 70
+Variante B | Abfangen bis 8000 ms | Balance ab 2306 ms | Rueckfuehrung 28 ms
+Abfangfenster: +/-500 cdeg fuer 250 ms
+Lerntest: Pitch-PD KP 30 KD 450 | a/v/Vorlauf max 1500 mm/s2 / 60 mm/s / 16 Schritte | aeussere Regler aus
+Rueck25 | Kx100 100 | Kv1000 50 | PitchMax_mdeg 500 | Filter_ms 0
+Gyro Z Offset [0.001 Grad/s]: -1303 | Sigma 104 | beibehalten
+Startphase: 43 Proben | letzte bei 2496 ms | Freigabe
+Startvorschau: Objekt horizontal 77 mm ab Sensor
+Handreferenz mGrad: 1001 | Sigma 87
+Reset L/R: Init 1/1 | Lauf 0/0 | I2C-Fehler 0/0
+Reifen | Eindruck um 2000 | Kontakt um 30000 | Achshoehe um 53000
+Geometrie: Rad_um 345575 | Schritte 3200 | MPU/TOF ab Achse 65/60 mm
+Gyro-Vorzeichen: InitTest OK | Einzelrad 14 ms | Radpaar 49 ms
+FF Prozent 0 | Profil 25 mm/s | Rampe 50 mm/s2
+Notch Prozent 50 | f0_mHz 2350 | Q 3
+Radkreis K 12 | PDmax 35 mm/s | Fenster 6 | g 9810 mm/s2
+Kv10 15 | Interpolation 7 ms | Fenster 6/28 | Schwellen 3/7 mm/s | Gyrogewicht 995/1000
+Hysterese: Umkehr ab 2 Mikroschritten
+MPU-Test: 41 Werte | Phase Handlage | max. dt 7 ms
+Letzte Probe [0.01 Grad]: Acc 88 Gyro 0 | Bias [0.001 Grad/s] -1303
+DMA USART2 | Freigabe -6000 mGrad | Anlauf Kd 100
+Zentrierung Stopp 742 ms | Pitch 1.25 Grad | >24 seit 35 ms
+Zentrierung Gyro roh/korr/eff 25.1/25.4/24.5 Grad/s
+MPU TMC222 | InitTest gueltig 1 | Offset -1.303 Grad/s | Sigma 0.348 Grad/s | Montagekorrektur 0 Grad
+Gyro Z [Grad/s] Offset -1,303 | Streuung 0,104 | beibehalten
+Handlage ohne Gyro-Ruhetest | Offsetdifferenz 0 mGrad/s | Handbewegung Sigma 104 mGrad/s
+Variante B - Max |Delta v| 0,00 mm/s | Korrektur max 0,00 mm/s | Vorlauf roh max 0,00 Schritte
+Abfangen: 105 Takte | Pitch RMS 0,000 Grad | Vorlauf begrenzt 0
+Abfangen nicht abgeschlossen
+Max |a| 0 mm/s2 | |v| 0,00 mm/s | Vorlauf/Rest 1/1 Schritte
+Begrenzte Takte a/v/Pos 0/0/0 von 105 | Abweichungen von 7 ms 0
+Zentrierung 1 | 0 bis 0 Grad | 588 ms | 500 ms im Band +/-0.2 Grad ja | Ueberschwingen 0 Grad
+Zentrierung L/R-Paare 2 | Abstand Mittel 98 ms | volle Fenster 2
+Zentrierung Gyro RMS Anfang/Ende 0/0 Grad/s | Peak nach 0 ms
+Schrittbezogener Gyro eff. (Grad/s, Richtung normiert, ab 0 ms alle 7 ms) 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+Gyro-Diagnose: kein geeignetes Standfenster ab 1,5 s
+Stand | Achse 7 ms RMS 0,00 mm/s | Anteil kurz 0,0 % | mittleres Messalter 92,0 ms
+Bandsperre 2,35 Hz Q 3 | Mischung 50 % | Stand ab 500 ms
+Gyro RMS [Grad/s] korrigiert / Tiefpass / Sperre / wirksam 0,000 / 0,000 / 0,000 / 0,000
+Pitchwachstum 1 bis 6 s nicht auswertbar
+Frequenzgang: Standfenster zu kurz
+Kopplung: Standfenster zu kurz
+Endfenster: zu kurz oder zu wenige Messwerte
+Wachstumsrate, Verdopplungszeit und Halbwertszeit: zu wenige Daten oder zu geringe Streuung
+Ruhiger Stand inkl. Nachlauf 0 ms | Rad abs L/R 0,00/0,00 mm | netto 0,00/0,00 mm
+TMC222: erwartete Spitzenwerte IRun 800 / IHold 200 mA, 323 ms Nachlauf. Keine Strommessung.
+Rad L | H=2 | Umkehr Ziel/IC 1/0 | Sperrfolgen 0 | gesperrte Takte 0
+Rad L pro s | Ziel/IC 1,36/0,00 | Sperrfolgen 0,00
+Rad R | H=2 | Umkehr Ziel/IC 1/0 | Sperrfolgen 0 | gesperrte Takte 0
+Rad R pro s | Ziel/IC 1,36/0,00 | Sperrfolgen 0,00
+Beide Raeder pro s | Umkehr Ziel/IC 2,72/0,00 | Sperrfolgen 0,00 | Sperrtakte 0,00
+Rad L | IRun>IHold 1 | IHold>IRun 0 | max. Stillstand 406 ms
+Rad R | IRun>IHold 1 | IHold>IRun 0 | max. Stillstand 392 ms
+Regler Kp 30 | Kd 450 | Alpha 0,70
+500 ms: Sigma [Grad], RMS P/D [mm/s2], D/P, Limit a/v [%], Rad L/R absolut und netto [mm]
+0-500 ms | 0,000 | 0/0 | n/a | 0,0/0,0 | abs 0,0/0,0 netto 0,0/0,0
+Relatives Wachstum: zu kurz oder Anfangsstreuung unter 0,001 Grad
+Keine Balancephase erreicht
+Pitch ab 500 ms Mittel 0,000 | Sigma 0,000 Grad
+Pitch-Spektrum: zu kurze Reihe (<1,4 s)
+Balance Pitch: zu kurze Reihe
+
+Parametersaetze
+Versuch 1: Standtest, Sollpitch 0 Grad

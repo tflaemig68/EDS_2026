@@ -1,0 +1,5 @@
+﻿Bala-V3.97 TMC222 ReifenHyst 8
+Ergebnis: Abbruch B1
+Reifen 0 frische Proben | Luecken >70 ms 0
+Kalibrierung -10..10 Grad in um | 0 0 0 0 0 0 0 0 0
+WARNUNG Teilversuch. Keine Parameterfreigabe.

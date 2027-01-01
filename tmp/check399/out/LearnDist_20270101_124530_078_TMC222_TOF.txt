@@ -1,0 +1,4 @@
+﻿Bala-V3.98 TMC222 TOF 0
+Ergebnis: TOF Winkel
+Proben 0 | groesster Abstand 0 ms
+WARNUNG Teilmessung ohne Freigabe zur Identifikation.

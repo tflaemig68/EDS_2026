@@ -453,7 +453,7 @@ int16_t mpuGetPitch(MPU6050_t* sensor)
 	}
 	sensor->pitchAccel = atan2(longAxis, yawAxis)-sensor->pitchZero;
 
-    // V3.20: Montagewinkel und Gyro-Nullpunkt haben verschiedene Einheiten.
+    // Montagewinkel und Gyro-Nullpunkt haben verschiedene Einheiten.
     // Gyro genau einmal korrigieren. Gewicht bei 7 ms unveraendert,
     // bei TFT-Pausen mit derselben Zeitkonstante exponentiell absenken.
     float rate = sensor->gyro[sensor->RPY[1]-1] - sensor->gyroOffset;

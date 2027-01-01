@@ -1,0 +1,8 @@
+﻿Bala-V3.97 TMC222 TOF 60
+Ergebnis: TOF Zeitgrenze
+Proben 60 | groesster Abstand 7768 ms
+Kalibrierung 3/9 | Fehler abs. Mittel 0.168 max 0.39 Grad | im Punkt max 239 ms
+Kalibrierung Soll/Ist -10,00/-10,159 Grad | Achse 155,22 mm | Delta 0 Grad offen mm | Sigma 1.52 mm
+Kalibrierung Soll/Ist -7,50/-7,759 Grad | Achse 155,86 mm | Delta 0 Grad offen mm | Sigma 1.33 mm
+Kalibrierung Soll/Ist -5,00/-4,961 Grad | Achse 157,56 mm | Delta 0 Grad offen mm | Sigma 1.72 mm
+WARNUNG Keine Freigabe. Referenzabstand, Streuung und Fixierung pruefen.

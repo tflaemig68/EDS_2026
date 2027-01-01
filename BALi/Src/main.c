@@ -77,9 +77,9 @@ static volatile uint32_t measurementMs;
 
 #define StepPaCount   5
 // Reihenfolge: iRun, iHold (auch nach Wiedereinschalten), vMin, vMax, Beschleunigung
-// V3.25: Vmin-Index fuer TMC222 und AMIS30624 von 2 auf 1 senken,
+// Vmin-Index fuer TMC222 und AMIS30624 von 2 auf 1 senken,
 // damit die Motoren bei kurzen Stellwegen langsamer anlaufen.
-// V3.82: Gleiche Indizes an beide Treiber uebergeben. Der bisherige
+// Gleiche Indizes an beide Treiber uebergeben. Der bisherige
 // TMC-Wert 0 begrenzt auch beim AMIS die Startgeschwindigkeit.
 static const uint8_t StepPaValue[StepPaCount] = {15, 7, 1, 0, 4};
 static const uint8_t stepMode   = 3;	//!< 1/16 microstepping
@@ -95,8 +95,11 @@ static I2C_TypeDef *FindDeviceBus(uint8_t address)
 static bool InitVL53L0X(TOFSensor_t *sensor, I2C_TypeDef *bus)
 {
     initTOFSensorData(sensor, bus, TOF_ADDR_VL53LOX, TOF_DEFAULT_MODE_D, 100);
-    configTOFSensor(sensor, TOF_DEFAULT_MODE_D, true);
-    if (sensor->Ranging_Profiles_t == TOF_RANGINGPROFILE_ERROR || !TOF_init(sensor))
+    // Erst nach Tuning und Kalibrierung das Zeitbudget setzen.
+    // Sonst ueberschreiben die Defaultregister den berechneten Timeout.
+    sensor->enableTOFSensor = true;
+    if (!TOF_init(sensor) || !TOF_set_ranging_profile(sensor) ||
+        sensor->Ranging_Profiles_t == TOF_RANGINGPROFILE_ERROR)
     {
         sensor->enableTOFSensor = false;
         tftPrint("TOF init failed", 0, 80, 0);
@@ -182,7 +185,7 @@ static int CheckAndInitI2cSlaves(uint8_t *DevMask,
                 if (result < 0) break;
                 if (result == 0)
                 {
-                    // V3.20: Erst nach mpuInit die gemeinsame ms-Uhr verbinden.
+                    // Erst nach mpuInit die gemeinsame ms-Uhr verbinden.
                     pMPU1->clockMs = &measurementMs;
                     *DevMask |= DevMPU1;
                     tftPrint("MPU6050 OK", 0, 65, 0);
@@ -204,7 +207,7 @@ static const struct {
     char *label;
     uint8_t required;
 } modes[] = {
-    // V3.73: Bei vollstaendiger Hardware startet die Auswahl auf Learn.
+    // Bei vollstaendiger Hardware startet die Auswahl auf Learn.
     { M_LearnDistCtrl,   "Learn ...",         BALANCE_DEVICES | DevTOF1 },
 	{ M_DispMpuData,     "TOF-MPU-Werte",     DevMPU1 | DevTOF1 },
 	{ M_DispTofData,     "TOF-MPU-Grafik",    DevTOF1 },
@@ -228,7 +231,7 @@ static bool ModeAvailable(TaskModus mode, uint8_t devices)
 }
 
 // SmallFont: 8 x 12 Pixel. Kopf- und Fusszeile gehoeren updateDisplay().
-// V3.50: Die Lernfunktionen teilen sich einen Eintrag mit Untermenue.
+// Die Lernfunktionen teilen sich einen Eintrag mit Untermenue.
 enum { MENU_FIRST_Y = 13, MENU_ROW_HEIGHT = 12,
        MENU_HINT_Y = DISPLAY_FOOTER_Y - 13 };
 _Static_assert(MENU_FIRST_Y + MODE_COUNT * MENU_ROW_HEIGHT <= DISPLAY_FOOTER_Y,
@@ -298,7 +301,8 @@ static TaskModus SelectMode(uint8_t devices)
     else
     {
         tftFillScreen(tft_BLACK);
-        if (mode != M_DispTofData)
+        // Das Lernmenue nutzt die erste Zeile einschliesslich Cursor.
+        if (mode != M_DispTofData && mode != M_LearnDistCtrl)
             tftPrint(modes[available[selected]].label, 0, 0, 0);
     }
     return mode;
@@ -307,7 +311,7 @@ static TaskModus SelectMode(uint8_t devices)
 static Scope_t tofScope;
 static bool measurementReady;
 
-// V3.20: Nur bei stillstehenden Motoren kalibrieren. Der Mittelwert einer
+// Nur bei stillstehenden Motoren kalibrieren. Der Mittelwert einer
 // ruhigen Drehrate darf bereits vor der Kalibrierung groesser als 3 Grad/s
 // sein. Streuung und Winkeldrift verhindern das Einlernen einer Drehung.
 typedef struct {
@@ -316,7 +320,7 @@ typedef struct {
     float angle, rate, angleM2, rateM2, firstHalf, sigma;
 } GyroWindow;
 static GyroWindow gyroWindow;
-// V3.77: Gleicher Aufbau und gleiche Startwerte. Jeder Treibertyp
+// Gleicher Aufbau und gleiche Startwerte. Jeder Treibertyp
 // kennzeichnet hier genau ein Fahrzeug. Keine abweichenden Reifenmasse raten.
 // Montagekorrektur und Regler im Editor, Sensorbias nur aus dem InitTest.
 typedef struct {
@@ -376,7 +380,7 @@ static bool CalibrateGyro(MPU6050_t *imu, float angle, uint32_t now)
 #include "learnDistCtrl.inc"
 static uint32_t lastMpuMs, calibrationScreenMs;
 
-// V3.20: Auch ein bewegtes Fahrzeug muss seine Werte anzeigen koennen.
+// Auch ein bewegtes Fahrzeug muss seine Werte anzeigen koennen.
 // Beim Eintritt maximal ein Ruhefenster fuer den Abgleich reservieren.
 // Bei fehlendem Abgleich periodisch einen neuen Versuch zulassen.
 static bool ReserveCalibrationWindow(void)
@@ -552,7 +556,7 @@ static void UpdateMeasurements(Balancer_t *b)
                       * 57.29578f, imu->sampleMs);
     }
     if (!(b->devMask & DevTOF1) || !isSystickExpired(b->DistCtrlTaskTick)) return;
-    systickSetTicktime(&b->DistCtrlTaskTick, (tof->Ranging_Profile_time)+15);		// Reserve von 20 ms zzgl. der angegebenen Messdauer
+    systickSetTicktime(&b->DistCtrlTaskTick, bala.DistCtrlTaskTick); // 49 ms unabhaengig von 40 ms Sensorperiode
 
     uint8_t status;
     if (i2cBurstRegRead(tof->i2c_tof, tof->TOF_address_used,
@@ -658,17 +662,25 @@ int main(void)
             systickUpdateTimerList((uint32_t *)timerList, arraySize);
         }
 #endif
-        SeriesPump(); // V3.87: USART2-DMA ohne Warten auf den Blockabschluss bedienen
+        SeriesPump(); // USART2-DMA ohne Warten auf den Blockabschluss bedienen
         /* B1 returns to the existing menu only after startup has finished. */
         if (checkBlueButtom() && I2cCheckResult == 0)
         {
             // B1 am Ergebnisbildschirm sendet die letzte Messung erneut.
             // Bei Abbruch zuerst Motoren stoppen, dann Teilfahrt ausgeben.
-            if (learn.resultPending)
+            if (benchTest.active || benchTest.sending) {
+                // B1 kann die Halteposition auch vor Neustart und beim USB-Versand loesen.
+                if (benchTest.kind==BENCH_TOF && !BALA.tofAlign) {
+                    BalancerReturnToMenu(&BALA);
+                    BALA.TaskMode=M_LearnDistCtrl;
+                }
+                if (benchTest.active) BenchFinish("Abbruch B1");
+            }
+            else if (learn.resultPending)
                 LearnSendResult(&BALA);
             else if (BALA.TaskMode==M_LearnDistCtrl && BALA.learnEditing)
             {
-                // V3.71: B1 im separaten Lerneditor verwirft den
+                // B1 im separaten Lerneditor verwirft den
                 // Entwurf und bietet im Lernmenue den letzten USB-Block an.
                 BALA.learnEditing=false;
                 tftFillScreen(tft_BLACK);
@@ -721,7 +733,7 @@ int main(void)
 
                 case M_CheckI2cSlaves:
                 {
-                    // V3.52: Nur ein Sendefehler braucht B1 oder Drehknopf.
+                    // Nur ein Sendefehler braucht B1 oder Drehknopf.
                     if (learn.resultPending)
                     {
                         if (getRotaryPushButton() != 1) break;
@@ -744,7 +756,7 @@ int main(void)
                         break;
                     }
 
-                    // V3.20: Kalibrierung im Menue, keine Motorbefehle.
+                    // Kalibrierung im Menue, keine Motorbefehle.
                     // Die Tasten bleiben bedienbar, lange TFT-Pausen
                     // verwerfen das angefangene Fenster.
                     if ((BALA.devMask & DevMPU1) && !MPU1.gyroCalibrated)
@@ -762,7 +774,7 @@ int main(void)
                         //systickSetTicktime(&BALA.StepTaskTick, StepTaskTickS[M_CheckI2cSlaves]);
                         break;
                     }
-                    // V3.18: Vorpruefung und Abstandsvorschau vor automatischer Freigabe.
+                    // Vorpruefung und Abstandsvorschau vor automatischer Freigabe.
                     if (BALA.TaskMode == M_LearnDistCtrl)
                     {
                         // Unbekannte oder gemischte Treiber nie dem anderen Fahrzeug zuordnen.
@@ -826,7 +838,7 @@ int main(void)
                         {
                             char d[32];
 
-                            /* V2.7 mounting: RPY 2,3,-1 */
+                            /* MPU mounting: RPY 2,3,-1 */
                             sprintf(d, "RPY:%d,%d,%d   ",
                                     BALA.pIMU->RPY[0],
                                     BALA.pIMU->RPY[1],
@@ -875,10 +887,10 @@ int main(void)
                         bala.paramEdit(&BALA);
                         if (!BALA.learnEditing)
                         {
-                            // V3.78: Nach Montagekorrektur den InitTest wiederholen.
+                            // Nach Montagekorrektur den InitTest wiederholen.
                             if (vehicle->params.mountCdeg!=BALA.learnPitch.mountCdeg)
                                 initTestPassed=vehicle->valid=false;
-                            // V3.82: Gleiche Reglerparameter auch nach dem Editieren.
+                            // Gleiche Reglerparameter auch nach dem Editieren.
                             // Einbaulage und ermittelter Gyro-Bias bleiben individuell.
                             LearnVehicle *other=vehicle==&vehicleAmis ? &vehicleTmc : &vehicleAmis;
                             int16_t mount=other->params.mountCdeg;
@@ -889,7 +901,8 @@ int main(void)
                         }
                         break;
                     }
-                    if (initTestOnly) InitTest(&BALA);
+                    if (benchTest.active || benchTest.sending) BenchTick(&BALA);
+                    else if (initTestOnly) InitTest(&BALA);
                     else LearnTick(&BALA);
                     break;
                 case M_DistCtrl:

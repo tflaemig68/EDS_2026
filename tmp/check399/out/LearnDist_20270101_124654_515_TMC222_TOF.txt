@@ -1,0 +1,17 @@
+﻿Bala-V3.99 TMC222 TOF 180
+Ergebnis: TOF beendet
+Proben 180 | groesster Abstand 1049 ms
+Kalibrierung Ende 82110 ms | Soll/Ist 0/-0.03 Grad | Spitze 10.05 Grad | L/R 0/0 Schritte
+Kalibrierung Pitch aus IC 0 Grad | MPU minus IC -0.03 Grad
+Kalibrierung letzter TOF 82102 ms | Pitch -0.03 Grad | Achse 155 mm
+Kalibrierung 9/9 | Fehler abs. Mittel 0 max 0 Grad | im Punkt max 49 ms
+Kalibrierung Soll/Ist -10,00/-10,000 Grad | Achse 159,00 mm | Delta 0 Grad -1,00 mm | Sigma 0 mm
+Kalibrierung Soll/Ist -7,50/-7,500 Grad | Achse 159,25 mm | Delta 0 Grad -0,75 mm | Sigma 0 mm
+Kalibrierung Soll/Ist -5,00/-5,000 Grad | Achse 159,50 mm | Delta 0 Grad -0,50 mm | Sigma 0 mm
+Kalibrierung Soll/Ist -2,50/-2,500 Grad | Achse 159,75 mm | Delta 0 Grad -0,25 mm | Sigma 0 mm
+Kalibrierung Soll/Ist 0,00/0,000 Grad | Achse 160,00 mm | Delta 0 Grad 0,00 mm | Sigma 0 mm
+Kalibrierung Soll/Ist 2,50/2,500 Grad | Achse 160,25 mm | Delta 0 Grad 0,25 mm | Sigma 0 mm
+Kalibrierung Soll/Ist 5,00/5,000 Grad | Achse 160,50 mm | Delta 0 Grad 0,50 mm | Sigma 0 mm
+Kalibrierung Soll/Ist 7,50/7,500 Grad | Achse 160,75 mm | Delta 0 Grad 0,75 mm | Sigma 0 mm
+Kalibrierung Soll/Ist 10,00/10,000 Grad | Achse 161,00 mm | Delta 0 Grad 1,00 mm | Sigma 0 mm
+WARNUNG Abweichung mindestens 1 mm. Geometrie pruefen.

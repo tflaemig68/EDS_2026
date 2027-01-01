@@ -1,0 +1,138 @@
+# V3.96: Eigenes Protokoll ohne Motorfreigabe. Rohdaten bleiben auch
+# bei Abbruch erhalten. Nur abgeschlossene Reihen auswerten.
+function Measure-BaliPendulum($t,$g) {
+    # Positive Nulldurchgaenge mit Hysterese und linearer Interpolation.
+    $peaks=@(); $cross=@(); $peak=0.0; $armed=$false
+    for ($i=1;$i -lt $g.Count;$i++) {
+        $v=$g[$i]; $prev=$g[$i-1]
+        if ($v -lt -2) { $armed=$true }
+        if ($armed -and $prev -lt 0 -and $v -ge 0) {
+            $when=($t[$i-1]+($t[$i]-$t[$i-1])*(-$prev)/($v-$prev))/1000.0
+            if ($cross.Count) { $peaks+=$peak }
+            $cross+=$when; $armed=$false; $peak=0.0
+        }
+        $peak=[Math]::Max($peak,[Math]::Abs($v))
+    }
+    if ($peaks.Count -lt 4) { 'WARNUNG Weniger als vier volle Perioden. Keine Identifikation.'; return }
+    $n=$peaks.Count
+    $period=($cross[-1]-$cross[0])/$n
+    if ($period -lt 0.1) { 'WARNUNG Periode zu kurz.'; return }
+    $sq=$sx=$sy=$sxx=$sxy=0.0
+    for ($i=0;$i -lt $n;$i++) {
+        $dt=$cross[$i+1]-$cross[$i]
+        $sq+=($dt-$period)*($dt-$period)
+        $y=[Math]::Log($peaks[$i])
+        $sx+=$i; $sy+=$y; $sxx+=$i*$i; $sxy+=$i*$y
+    }
+    $cv=[Math]::Sqrt($sq/$n)/$period
+    $delta=($sx*$sy-$n*$sxy)/($n*$sxx-$sx*$sx)
+    "Pendel $n Perioden | T $([Math]::Round($period,4)) s | f $([Math]::Round(1/$period,3)) Hz | Streuung $([Math]::Round(100*$cv,2)) %"
+    if ($cv -gt 0.05 -or $delta -lt 0) { 'WARNUNG Unregelmaessige oder wachsende Schwingung. Kein J.'; return }
+    $omega2=([Math]::Pow(2*[Math]::PI,2)+$delta*$delta)/($period*$period)
+    $damping=$delta/($period*[Math]::Sqrt($omega2))
+    "Pendel logarithmisches Dekrement $([Math]::Round($delta,5)) | Daempfungsgrad $([Math]::Round($damping,5))"
+    if (!$Mass_kg -or !$Pivot_mm) { 'Pendel J offen. -Mass_kg und -Pivot_mm fuer die pendelnde Baugruppe angeben.'; return }
+    $d=$Pivot_mm/1000.0
+    $jp=$Mass_kg*9.81*$d/$omega2
+    $js=$jp-$Mass_kg*$d*$d
+    if ($js -le 0) { 'WARNUNG J unplausibel. Aufhaengung und Massendaten pruefen.'; return }
+    "Pendel m $Mass_kg kg | Abstand $Pivot_mm mm | J_P $([Math]::Round($jp,7)) | J_S $([Math]::Round($js,7)) kg m^2"
+}
+
+function Save-BaliBench {
+    $meta=Read-BaliLine
+    if ($meta -cnotmatch '^Bala-V3\.(?:9[6789]|100) (TMC222|AMIS30624) (TOF|Pendel) (\d+)$') { throw 'Pruefstandskopf fehlt.' }
+    $motor=$Matches[1]; $kind=$Matches[2]; $n=[int]$Matches[3]
+    $status=Read-BaliLine
+    if ($status -notlike 'Ergebnis: *' -or $n -gt 2400 -or ($kind -eq 'TOF' -and ($n%20 -or $n -gt 180))) { throw 'Pruefstandsdaten unplausibel.' }
+    $de=[Globalization.CultureInfo]::GetCultureInfo('de-DE')
+    $t=[int[]]::new($n); $g=[double[]]::new($n); $x=[double[]]::new($n)
+    # Eigene Zeitbasis fuer den letzten frischen TOF-Wert. Bei Abbruch
+    # niemals den Abstand mit einem spaeter gemessenen Pitch kombinieren.
+    # Ab V3.100 erst positive Winkel, Motorwinkel als siebtes Feld.
+    $withIC=$kind -eq 'TOF' -and $meta -like 'Bala-V3.100 *'
+    $order=if ($withIC) { @(0,250,500,750,1000,-250,-500,-750,-1000) } else { @(-1000,-750,-500,-250,0,250,500,750,1000) }
+    $pattern='^(\d+);(-?\d+);(-?\d+);(-?\d+);(\d+);(-?\d+)'
+    if ($withIC) { $pattern+=';(-?\d+)' }
+    $pattern+='$'
+    $diag=@()
+    if ($kind -eq 'TOF' -and ($withIC -or $meta -like 'Bala-V3.99 *')) {
+        $line=Read-BaliLine
+        if ($line -cnotmatch '^Ausrichtung [01] \d+(?: -?\d+){5} \d+ -?\d+ \d+ -?\d+$') {throw 'TOF Ausrichtung fehlt.'}
+        [int[]]$a=($line -split ' ')[1..11]
+        if ($a[0]) {
+            $diag+="Kalibrierung Ende $($a[1]) ms | Soll/Ist $($a[2]/100.0)/$($a[3]/100.0) Grad | Spitze $($a[4]/100.0) Grad | L/R $($a[5])/$($a[6]) Schritte"
+            $diag+="Kalibrierung Pitch aus IC $($a[10]/100.0) Grad | MPU minus IC $(($a[3]-$a[10])/100.0) Grad"
+            if ($a[7]) {
+                $diag+="Kalibrierung letzter TOF $($a[7]) ms | Pitch $($a[8]/100.0) Grad | Achse $($a[9]/1000.0) mm"
+            } else { $diag+='Kalibrierung ohne gueltige TOF-Probe im Motorlauf' }
+        } else { $diag+='Kalibrierung ohne Motorfreigabe' }
+    }
+    $last=-1; $maxDt=0; $inside=0; $sumError=0.0; $maxError=0.0
+    $data=@(for ($i=0;$i -lt $n;$i++) {
+        $line=Read-BaliLine
+        if ($line -cnotmatch $pattern) { throw "Probe $i defekt." }
+        $t[$i]=[int]$Matches[1]; $target=[int]$Matches[2]; $pitch=[int]$Matches[3]
+        $g[$i]=[int]$Matches[4]/100.0; $raw=[int]$Matches[5]; $x[$i]=[int]$Matches[6]/1000.0
+        if ($t[$i] -le $last) { throw 'Zeitstempel ungueltig.' }
+        if ($i) { $maxDt=[Math]::Max($maxDt,($t[$i]-$last)) }
+        $last=$t[$i]
+        if ($kind -eq 'TOF' -and ($target -ne $order[[Math]::Floor($i/20)] -or [Math]::Abs($pitch-$target) -gt 40 -or
+            [Math]::Abs($g[$i]) -gt 2 -or !$raw -or $raw -ge 8190 -or $x[$i] -lt 0)) { throw 'TOF-Punkt ungueltig.' }
+        if ($kind -eq 'TOF') {
+            # Fahrzeit zwischen den Winkeln getrennt vom Probenabstand ausgeben.
+            if ($i%20) { $inside=[math]::Max($inside,($t[$i]-$t[$i-1])) }
+            $err=[math]::Abs($pitch-$target)/100.0
+            $sumError+=$err
+            $maxError=[math]::Max($maxError,$err)
+            if (($withIC -or $meta -like 'Bala-V3.9[89] *') -and $err -gt 0.18) { throw 'TOF Winkel ausserhalb des Messbandes.' }
+        }
+        if ($kind -eq 'Pendel' -and ($target -or $raw -or $maxDt -gt 21)) { throw 'Pendelprobe ungueltig.' }
+        [pscustomobject]@{ms=$last;Soll_Grad=($target/100.0).ToString('F2',$de);Pitch_Grad=($pitch/100.0).ToString('F2',$de)
+            IC_Pitch_Grad=if ($withIC) { ([int]$Matches[7]/100.0).ToString('F2',$de) };
+            GyroZ_korr_Grad_s=$g[$i].ToString('F2',$de);TOF_mm=if ($raw) {$raw};TOFAchse_mm=if ($raw) {$x[$i].ToString('F3',$de)}}
+    })
+    if ((Read-BaliLine) -cne "END BALi $n") { throw 'Pruefstand unvollstaendig.' }
+    $folder=New-Item -ItemType Directory -Force -Path $OutputDirectory
+    $base=Join-Path $folder.FullName ("LearnDist_$(Get-Date -Format 'yyyyMMdd_HHmmss_fff')_$($motor)_$kind")
+    if ($n) { $data | Export-Csv "$base.csv" -NoTypeInformation -Encoding UTF8 -Delimiter ';' }
+    $report=@($meta,$status,"Proben $n | groesster Abstand $maxDt ms")
+    $report+=$diag
+    if ($kind -eq 'TOF' -and $n) {
+        $report+="Kalibrierung $($n/20)/9 | Fehler abs. Mittel $([math]::Round($sumError/$n,3)) max $maxError Grad | im Punkt max $inside ms"
+    }
+    if ($status -eq 'Ergebnis: Pendel beendet' -and $last -ge 15000) {
+        $report+=@(Measure-BaliPendulum $t $g)
+    } elseif ($kind -eq 'TOF' -and $n) {
+        $valid=$status -eq 'Ergebnis: TOF beendet' -and $n -eq 180
+        # Nullpunkt als Bezug. Nur vollstaendige und freigegebene Tabellen auswerten.
+        $zero=if ($withIC) { ($x[0..19] | Measure-Object -Average).Average } elseif ($n -ge 100) { ($x[80..99] | Measure-Object -Average).Average }
+        $worst=0.0
+        for ($i=0;$i -lt $n;$i+=20) {
+            $mean=($x[$i..($i+19)] | Measure-Object -Average).Average
+            $sq=0.0
+            for ($k=$i;$k -lt $i+20;$k++) { $sq+=($x[$k]-$mean)*($x[$k]-$mean) }
+            $actual=0.0
+            for ($k=$i;$k -lt $i+20;$k++) { $actual+=[double]::Parse($data[$k].Pitch_Grad,$de)/20 }
+            $icText=''
+            if ($withIC) {
+                $ic=0.0
+                for ($k=$i;$k -lt $i+20;$k++) { $ic+=[double]::Parse($data[$k].IC_Pitch_Grad,$de)/20 }
+                $icText=" | IC $($ic.ToString('F3',$de)) Grad | MPU-IC $(($actual-$ic).ToString('F3',$de)) Grad"
+            }
+            $errorText='offen'
+            if ($null -ne $zero) {
+                $err=$mean-$zero
+                $worst=[Math]::Max($worst,[Math]::Abs($err))
+                $errorText=$err.ToString('F2',$de)
+            }
+            $report+="Kalibrierung Soll/Ist $($data[$i].Soll_Grad)/$($actual.ToString('F3',$de)) Grad$icText | Achse $($mean.ToString('F2',$de)) mm | Delta 0 Grad $errorText mm | Sigma $([Math]::Round([Math]::Sqrt($sq/19),2)) mm"
+        }
+        if (!$valid) { $report+='WARNUNG Keine Freigabe. Referenzabstand, Streuung und Fixierung pruefen.' }
+        if ($worst -ge 1) { $report+='WARNUNG Abweichung mindestens 1 mm. Geometrie pruefen.' }
+    } else { $report+='WARNUNG Teilmessung ohne Freigabe zur Identifikation.' }
+    $text=$report -join [Environment]::NewLine
+    Set-Content "$base.txt" $text -Encoding UTF8
+    Show-BaliTest $text $base
+    if (!$NoClipboard) { try { Set-Clipboard -Value $text } catch { Write-Warning 'Zwischenablage nicht verfuegbar.' } }
+}

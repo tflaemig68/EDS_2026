@@ -1,0 +1,11 @@
+BEGIN BALi 33
+1;0;0;0;3;L;0;0;0;0;0;0;100;0;0;90000;0
+Bala-V3.87 TMC222 999 1 A 0 0 0 0 1 -1303 30 450 5000
+Ergebnis: Zentrierung Gyro
+Null500 120 150 7 0
+Takt 7 0
+DMA 55 Serie 9 Kd 100
+Zentrierstop 42 100 25500 26000 25000 35
+Gate1 1 2 3 4 5 6 7 8
+Gate2 1 2 3 4 5 6 7 8
+END BALi 1

@@ -4,10 +4,146 @@
 2. `LearnDist.cmd` doppelt anklicken. Das Fenster zeigt den erkannten ST-LINK-Port an. Bei mehreren Boards im Ordner BALi beispielsweise `.\LearnDist.cmd -Port COM11` starten.
 3. Das Fahrzeug sichern, ein festes Ziel ausrichten und M_LearnDistCtrl starten. Während der Fahrt bricht B1 die Messung ab. Das Fahrzeug sendet auch bei Abbruch die bis dahin erfassten Werte.
 4. Nach dem Motorstopp die Übertragung abwarten. Die Meldung im PC-Fenster bestätigt das Speichern. Mit **Strg+V** die Kurzdiagnose in den Chat einfügen. Für die komplette Zeitreihe zusätzlich die CSV-Datei anhängen.
-5. Bei einer Unterbrechung das Fenster offen lassen und die Messung erneut senden. Ab V3.52 im Lernmenue **USB erneut** waehlen. Am Ergebnisbildschirm sendet **B1** erneut.
+5. Bei ReifenHyst gibt es keinen Wiederholversand. Bei einer Unterbrechung anderer Tests das Fenster offen lassen und die Messung erneut senden. Ab V3.52 im Lernmenue **USB erneut** waehlen. Am Ergebnisbildschirm sendet **B1** erneut.
 6. Die CMD wartet nach dem Speichern auf die naechste Messung. **Q** im Konsolenfenster beendet die Aufzeichnung.
 
 Die Daten liegen unter `BALi\Messdaten\LearnDist_Datum_Uhrzeit_Millisekunden`. Die TXT-Datei enthält Diagnose und Parametersätze, die CSV-Datei enthält die Zeitreihe mit Semikolon und Dezimalkomma. Die Versuchsnummer verbindet beide Dateien. Die automatische Zwischenablage lässt sich mit `-NoClipboard` abschalten.
+
+## Kurzchronik ab V3.87
+
+Die Einträge beschreiben Änderungen der Firmware. Für die aktuellen Mechaniktests gelten die Profile aus V3.93, die Freigabe aus V3.94 und die Winkelgrenzen aus V3.95 mit den unten beschriebenen Anpassungen aus V3.96. Die ausführlichen Abschnitte darunter dokumentieren den jeweiligen früheren Stand.
+
+| Version | Änderung und Bedeutung für den Versuch |
+|---|---|
+| V3.87 | **dyn.MassVert** erhält getrennte Freigaben für M1 und M2. Der Kd-Anteil ist beim Anfahren und im Plateau wählbar. Ab Bremsbeginn gilt der volle Kd. Die Serie sendet über USART2 per DMA. |
+| V3.88 | Referenz, Diagnose, gesicherter Kippversuch und aktive Fahrt sind beim Kompilieren wählbar. Der Translationsnachweis berücksichtigt frische TOF-Zeitstempel sowie den zeitlichen Bezug zu Radposition und Pitch. Die Rotationskompensation lässt sich zunächst ohne Motoreingriff auswerten. |
+| V3.89 | Das Rückwärtsprofil über 25 mm erhält 225 ms je Rampe und 2.000 ms Konstantfahrt. Die Spitze beträgt 11,24 mm/s. Ab Fahrfreigabe bleiben insgesamt 5 s für Fahrt und Nachlauf. |
+| V3.90 | Zeitregister des VL53L0X korrigiert. Messzeitbudget 30 ms, Sensorperiode 40 ms, Abfrage alle 49 ms. In der aktiven Fahrt entfällt der separate Abbruch nach 850 ms ohne Translationsnachweis. Die Gesamtzeit bleibt begrenzt. |
+| V3.91 | Die zulässige Standardabweichung des Pitchfehlers steigt nach Kippstart in der aktiven Fahrt von 3,60° auf 5,48°. Die absoluten Abschaltwinkel bleiben unverändert. |
+| V3.92 | Für die aktive Rückwärtsfahrt über 25 mm gelten 160 ms je Rampe, 3.000 ms Konstantfahrt und 7,91 mm/s Spitze. Beim Aufrichten fällt der Fahranteil während der Konstantfahrt bis +3° auf null. Der Nachweis nutzt neun frische Proben. |
+| V3.93 | **dyn.MassVert** fährt automatisch A, B und C je einmal in beide Richtungen mit 100 % Kd. Rampen und Plateau dauern siebenmal so lang bei weiterhin 12 mm/s. Die Beobachtungszeit beträgt 2.500 ms je Richtung. |
+| V3.94 | Die Mechanikzentrierung zielt auf ±0,2°. Nach 6 s darf sie ±0,6° akzeptieren. Vor M1 sind bis zu 8 s Korrekturzeit und 8,9 s bis zur Freigabe möglich. Bei spätem M1 kann das Zeitfenster vor M2 kürzer sein. 500 ms Ruhe bleiben erforderlich. |
+| V3.95 | Die automatische Ausrichtung darf bei bis zu ±8° beginnen. Der motorlose InitTest bleibt bei ±5°. Im aktiven Mechanikprofil schaltet `pitchKipp` bei ±12° ab. Die gesonderte Fahrgrenze von +10° und −10° bzw. −12° ab Kippstart bleibt erhalten. Alle Regleroptionen melden dieselbe Firmwareversion. |
+| V3.96 | **dyn.MassVert** erhält bis zu 16 s Zentrierzeit, drei Schrittintervalle, eine späte Toleranz von ±0,8° und eine überwachte Rückstellung. Die Serie vergleicht sechs Profilpaare. Neu sind zwei motorlose Prüfstandstests und die Berechnung einer möglichen Anschlussbeschleunigung ohne Motoreingriff. |
+| V3.97 | **ReifenHyst** ergänzt die TOF-Korrekturtabelle, langsame Winkelstufen, geschlossene Zyklen, Halteversuche und vier Rampen. Format 35 liefert synchrone Messwerte für die Auswertung von Restweg, Bewegungsbeginn und Zweigabstand. Das Play-Modell ist rein diagnostisch. |
+| V3.98 | **TOF Geometrie** richtet das Chassis mit beiden Steppern automatisch aus. Beide Räder vor dem Start fixieren. Die MPU bestätigt jeden Winkel. Die Rückkehr auf 0° gehört zur Freigabe. **MPU Pendel** bleibt motorlos. |
+| V3.99 | **TOF Geometrie** schaltet bei ±15° ab. Die neun Sollwinkel bleiben bei −10° bis +10°. Die Wache für die Radfixierung bleibt bei 1,5° Abweichung. Bei Abbruch meldet die Firmware auch ohne vollständigen Messpunkt die letzten Zustandswerte. |
+| V3.100 | **TOF Geometrie** bestimmt den Bezug unter Haltestrom und misst zuerst 0° und positive Winkel. MPU, IC-Pitch und TOF-Achsabstand stehen je Probe in der CSV. USB und Zurueck haben feste Menüzeilen. |
+| V4.01 | **TOF Geometrie** vergleicht IC, Gyro, Beschleunigungswinkel und fusionierten Pitch. Tangentialkorrektur, Schwerpunktwinkel, Latschreserve und Warnzeit dienen nur der Diagnose. Die letzten 180 MPU-Takte werden separat exportiert. |
+| V4.02 | **TOF Geometrie** stellt ab einer Abweichung über 0,20° nach und misst innerhalb ±0,25° nach 500 ms Ruhe. Nur bestätigte Radpaare zählen. Bei mehr als 1,50° Differenz zwischen MPU und IC folgt eine Nachprüfung im Stand. Startdiagnose und Winkelverhältnis ergänzen den Export. |
+| V4.03 | **Fahrstrecke** ersetzt die V3.88-Buildvarianten. Vor jeder aktiven Rückwärtsfahrt werden 5, 10 oder 25 mm am Drehknopf gewählt. Regler, Translationsnachweis und USB-Auswertung verwenden das bestätigte Profil. |
+| V4.04 | **TOF Geometrie** zeigt vor dem Knopfdruck unten den aktuellen horizontalen Abstand X und den Achsabstand A in mm. Die Bewertung gilt nur für das Abstandsfenster. |
+| V4.05 | **TOF Geometrie** prüft bei gesperrter Bewegung den Stillstand über ein gleitendes Fenster. PowerShell zeigt die Ruhebedingungen getrennt vom Fixierungsfehler. |
+
+### V4.05 im Versuch
+
+Wenn MPU-Pitch und Motorwinkel bei bestätigtem Motorpaar um mehr als 1,5° voneinander abweichen, bleiben die Motoren am aktuellen Ziel. In maximal 4 s muss mindestens ein zusammenhängendes Fenster von 500 ms vorliegen (bei 7 ms typischerweise 73 Werte über 504 ms). Beide Motorpositionen müssen unverändert bestätigt sein. Zulässig sind höchstens 0,35° Pitch-Spannweite, 0,5°/s Betrag des zeitgewichteten vorzeichenbehafteten Gyromittels und 8°/s absolute Gyrospitze. Die bisherigen Zeitgrenzen für Messpunkt und Gesamttest gelten weiterhin.
+
+Bei Ruhe und höchstens 1,5° Differenz setzt die Ausrichtung automatisch fort. **TOF Fixierung** bedeutet weiterhin mehr als 1,5° Differenz trotz Ruhe. Die IC-Zähler messen keine Bewegung der Räder relativ zum Prüfstand. **TOF Ruhe fehlt** bedeutet, dass die Nachprüfung kein gültiges Ruhefenster rechtzeitig gefunden hat. Die Startbedingungen, die Annahme der TOF-Messpunkte und die ±15°-Abschaltung bleiben unverändert.
+
+Der Bericht enthält das letzte Ruhefenster. In der Winkel-CSV nennt `RuheStatus` die Ursachen. `RuheMaske` kombiniert 1 für ein unvollständiges Fenster, 2 für fehlende Motorbestätigung, 4 für Pitchhub, 8 für Gyromittel und 16 für Gyrospitze. Null bedeutet nur bei Paarstatus 2 eine bestandene Ruheprüfung.
+
+### V4.04 im Versuch
+
+Bei ungefähr aufrechtem Chassis das feste, senkrechte Ziel auf etwa `X75 A155 OK` ausrichten. X ist der horizontale Abstand ab TOF wie beim Standtest, A der Abstand ab Radachse. Für `OK`, `zu nah` oder `zu weit` zählt der ungerundete Achsabstand (140–170 mm). R steht für den Rohwert bei einem rechnerischen Bodentreffer. Fehlende oder ungültige Werte werden gekennzeichnet. Die Anzeige ersetzt keine mechanische Sicherung.
+
+Die Vorschau fragt den TOF alle 49 ms ab und aktualisiert die unterste Zeile alle 490 ms. Mit dem Knopfdruck endet die Vorschau. Die Startprüfung erfasst eigene Messwerte. Während der motorischen Ausrichtung bleibt die Vorschau aus. Die Ruheprüfung und Schutzgrenzen sind unverändert.
+
+### V4.03 im Versuch
+
+Nach erfolgreichem **InitTest** im Lernmenü **Fahrstrecke** wählen. Mit dem Drehknopf die gewünschte Rückwärtsfahrt markieren und per Druck bestätigen. Erst dann beginnt die Startprüfung. **Zurueck** verwirft die Auswahl und erhält die letzte Messung für **USB erneut**. Beim Einschalten sind 25 mm vorausgewählt, danach bleibt die letzte bestätigte Strecke bis zum Neustart im RAM.
+
+| Sollweg | Rampe je Richtung | Konstantfahrt | Spitzengeschwindigkeit | Profil mit Nachlauf | Frische TOF-Proben je Fenster |
+|---:|---:|---:|---:|---:|---:|
+| −5 mm | 250 ms | 150 ms | 12,50 mm/s | 4.150 ms | 7 |
+| −10 mm | 400 ms | 100 ms | 20,00 mm/s | 4.400 ms | 7 |
+| −25 mm | 160 ms | 3.000 ms | 7,91 mm/s | 5.000 ms | 9 |
+
+Die Tabelle `learnDrives` in `BALO/Src/balancer_t.c` enthält die drei Profile. Die Angabe „Modus 3“ im Protokoll kennzeichnet den aktiven Fahrregler für die bisherige Auswertung. Ältere Dateien bleiben lesbar. Die aufgezeichnete Strecke ist ein Sollwert, der tatsächliche Weg wird weiterhin getrennt geprüft.
+
+### V4.02 im Versuch
+
+- Beide Räder sichern und das Chassis unabhängig vom Haltestrom gegen Umfallen sichern. Für **TOF Geometrie** gelten beim Start und bei der Nullpunktprüfung 155 ±15 mm Achsabstand. Das entspricht in Nulllage 75 ±15 mm horizontal ab TOF. Die übrigen Lernversuche behalten ihre bisherigen Grenzen.
+- Bei fehlender Freigabe nach fünf Sekunden nennt der Bericht die zuletzt fehlende Startbedingung. Die Zähler für Pitch und Gyro beziehen sich auf MPU-Takte, die für fehlende oder ungültige Daten und Abstand auf TOF-Abfragen. Die letzte gültige Achsdistanz kann älter als der letzte Pitch sein.
+- Erst nach bestätigten Soll- und Istpositionen beider Räder wird die Fixierung bewertet. Über 1,50° Differenz sperrt die Steuerung neue Schritte sofort. Nach 500 ms Ruhe mit bestätigtem Paar prüft sie erneut. Bis einschließlich 1,50° setzt sie die Messung fort, darüber meldet sie `TOF Fixierung`. Ohne ausreichende Ruhe innerhalb von zwei Sekunden endet der Versuch mit `TOF Ruhe fehlt`. Haltestrom bleibt in beiden Fällen aktiv. B1 und die sofortige ±15°-Abschaltung bleiben wirksam.
+- `Paarstatus` in der Winkel-CSV bedeutet 0 für ausstehende Bestätigung, 1 für ein vollständiges Paar und 2 für die Nachprüfung. Bei Status 0 bleibt `MPU_IC_Grad` leer. Der Bericht enthält Anzahl der Sperren und Fortsetzungen sowie Dauer und absoluten Fehler der letzten Nachprüfung.
+- `Faktor_MPU_IC` ist die Änderung des mittleren MPU-Pitch geteilt durch die Änderung des mittleren IC-Winkels gegenüber dem gemessenen Nullpunkt desselben Laufs. Je Punkt werden 20 Proben gemittelt. Bei weniger als einem Mikroschritt IC-Differenz bleibt das Feld leer. Der Faktor dient nur der Diagnose. Für den erweiterten Export die aktualisierten PowerShell-Skripte zusammen verwenden.
+
+### V4.01 im Versuch
+
+Die Läufe vom 01.01.2027 um 16:05:37 und 16:06:55 erreichten je vier vollständige Punkte. Bei +7,5° blieb die Differenz MPU minus IC über 931 ms jeweils über 1,2°. Bei +10° stoppte die Fixierungswache beide Läufe. Der Versuch um 16:06:12 erreichte keine Motorfreigabe. Die Ursache ist offen.
+
+- Das aktualisierte `LearnDist.cmd`-Paket mit den neuen PowerShell-Dateien verwenden. Das Protokoll 34 erkennt die Erweiterung an V4.01. Die TOF-CSV enthält je frischer Probe den MPU-Zeitstempel sowie die neuen Diagnosefelder. Die Datei `*_TOF_Winkel.csv` enthält nach Referenzbildung bis zu 180 MPU-Takte vor Ende oder Abbruch (nominal 1,26 s). Sie enthält keine wiederholten Entfernungen. Ohne Referenz bleibt nur der Textbericht.
+- `GyroPitch_Grad` integriert ab Motorfreigabe. `AccPitch_Grad` ist der vorhandene Beschleunigungswinkel. `Alpha_Grad_s2` nutzt die tatsächliche Abtastzeit und 35 ms Filterzeitkonstante. Bei Lücken über 21 ms startet die Ableitung neu. `Tangential_mm_s2` folgt zusätzlich dem Beschleunigungsfilter. `AccKorr_Grad` berücksichtigt den Montageoffset und setzt eine feste Achse voraus. Die RMS-Differenzen zum Gyro sind ein Vergleich, kein unabhängiger Genauigkeitsnachweis.
+- `BetaS_Grad`, `Schwerpunkt_mm` und `LatschReserve_mm` beziehen sich auf die angenommene Mitte der Aufstandsfläche. Positive Reserve bedeutet Schwerpunktprojektion innerhalb der Kontaktfläche. Die Druckverteilung wird nicht gemessen.
+- `Warnzeit_ms` erfasst zusammenhängende Intervalle über 1,20° absoluter MPU-IC-Abweichung. Der Bericht nennt die längste Dauer im gesamten Lauf. Die Auswertung der Messpunkte beginnt wie bisher nach mindestens 300 ms Ruhe. Die sofortige Fixierungswache über 1,50°, die Winkelabschaltung und der Haltestrom bleiben unverändert.
+- Für den nächsten Lauf Rad und Chassis getrennt markieren und filmen. Bei einer bleibenden Abweichung die Radfixierung und die tatsächliche Drehung pro Schritt unabhängig prüfen. Siehe [Erläuterungsskript](BALi_V4.01_Winkelbetrachtung.pdf).
+
+### V3.100 im Versuch
+
+Beide Räder fixieren und das Chassis unabhängig vom Motorstrom gegen Umfallen sichern. Nach **InitTest** und der Startfreigabe wartet die Steuerung mindestens 500 ms mit Haltestrom und genullten Motorzählern. Erst danach setzt sie den Bezug für den IC-Pitch. Bei 3 200 Mikroschritten pro Umdrehung gilt θ_IC = θ_Start − 0,1125° × (L + R)/2. Die IC-Zähler liefern keine unabhängige Messung des mechanischen Winkels.
+
+Messfolge 0°, +2,5°, +5°, +7,5°, +10°, zurück auf 0°, −2,5°, −5°, −7,5°, −10°, zurück auf 0°. Je Messpunkt 20 frische Proben, beide Rückfahrten ohne zusätzlichen Messpunkt. Nur die vollständige Reihe mit erfolgreicher Rückkehr und bestandener Plausibilitätsprüfung gibt die Tabelle frei. Die 1,5°-Überwachung und die ±15°-Abschaltung bleiben aktiv.
+
+Nach Messende, bei `TOF Fixierung`, `TOF Signal` oder `TOF Zeitgrenze` bleiben die Motoren nach Freigabe mit dem konfigurierten Haltestrom (Index 7) im Stillstand, auch während USB und im Lernmenü. Dort läuft keine aktive Lageregelung. Vor dem Lösen der Fixierung Chassis abstützen und B1 drücken oder Zurueck wählen. Schutzfehler können den Haltestrom absenken. **MPU Pendel** bleibt motorlos.
+
+### V3.99 im Versuch
+
+Nur auf dem gesicherten Prüfstand mit beiden fixierten Rädern verwenden. Chassis und Leitungen müssen bis zur neuen Abschaltgrenze mit zusätzlicher Reserve für den Nachlauf frei bleiben. Die Radfixierung vor dem Start selbst prüfen. Die Software überwacht nur die Plausibilität der Bewegung.
+
+Bei `TOF L/R` liegen die Motoren mehr als zwei Schritte auseinander. `TOF Fixierung` bedeutet mehr als 1,5 Grad Differenz zwischen MPU und erwartetem Pitch.
+
+Die Startgrenze ±8°, die Mechanikgrenze ±12° sowie die Grenzen für ReifenHyst und Fahrt bleiben erhalten. Für die aktive TOF-Kalibrierung greift eine eigene Winkelwache. `TOF Winkel`, `TOF Modus` und `TOF Sollwinkel` unterscheiden die gemessene Neigung von fehlerhaften Betriebszuständen und ungültigen Sollwerten.
+
+Für das erweiterte Format 34 die mitgelieferten PowerShell-Dateien zusammen aktualisieren. Die TXT-Datei nennt Sollwinkel, letzten MPU-Wert, betragsgrößten Pitch mit Vorzeichen und den aus den Motorschritten erwarteten Pitch sowie L/R-Zähler. Der letzte gültige TOF-Achsabstand hat einen eigenen Zeitstempel und Pitch. Die Auswertung vergleicht jeden vollständigen 20er-Block auch bei Teilmessungen. Die Korrekturtabelle wird weiterhin erst nach neun Punkten, Rückkehr und erfolgreicher Prüfung freigegeben.
+
+### V3.98 im Versuch
+
+1. `LearnDist.cmd` starten und **InitTest** abschließen. Für **TOF Geometrie** beide Räder gegen Drehung und Verschiebung sichern. Das Chassis muss sich um die feststehende Achse frei neigen können. Den Aufbau auch bei abgeschalteten Motoren gegen Umfallen sichern. Ziel senkrecht bei etwa 75 mm horizontal ab TOF in Nulllage aufstellen.
+2. **TOF Geometrie** wählen, Chassis ungefähr aufrecht (±8°) und ruhig positionieren. Mit dem Drehknopf die Fixierung bestätigen. Nach 500 ms Ruhe und drei gültigen Zielmessungen werden die Motoren automatisch freigegeben. B1 bricht ab und stoppt die Motoren. Bei einem Abbruch gibt es keine automatische Rückfahrt.
+3. Das Chassis fährt −10° bis +10° in 2,5°-Stufen und danach zurück auf 0°. Die Motoren erhalten paarweise einzelne Mikroschritte mit mindestens 49 ms Abstand zwischen den Paaren. Der Pitch wird alle 7 ms geprüft. Während der Bewegung bleibt die TFT-Anzeige statisch. Je Winkel sind 300 ms Ruhe und 20 frische TOF-Proben im Band ±0,18° erforderlich.
+4. Eine Differenz über 1,5° zwischen MPU und aus den IC-Zählern erwarteter Neigung deutet auf Bewegung der Räder, Schrittverlust oder ein Vorzeichenproblem hin. Weitere Stopps erfolgen bei 11° Neigung, mehr als zwei Schritten L/R-Differenz, über 200 ms ohne gültige TOF-Probe, 18 s je Position oder 90 s insgesamt. Die bestehende Treiber-, Weg-, MPU- und Gyroüberwachung bleibt aktiv. `LEARN_TOF_AUTO=0` sperrt die motorische Kalibrierung.
+5. Nur **TOF beendet** nach Rückkehr und Tabellenprüfung gibt die Kalibrierung für **ReifenHyst** frei. Erst nach Motorstopp die Fixierung lösen. Die Tabelle gilt bis zum Reset, bis zum nächsten InitTest oder erneuten Kalibrieren. PowerShell zeigt die Winkelabweichung und die größte Probenlücke innerhalb eines Messpunkts getrennt von den Verfahrzeiten an. Das Protokoll bleibt Format 34 bei 115200 Baud.
+
+### V3.97 im Versuch
+
+[Vorlesungsskript zur Reifenhysterese](BALi_V3.97_Reifenhysterese.pdf) mit Zeichnung Rev. 1.6 und Messdaten der Profile B und C.
+
+1. `LearnDist.cmd` vor dem Versuch öffnen. `ReifenHyst.ps1` muss neben `LearnDist.ps1`, `Mechanik.ps1` und `Pruefstand.ps1` liegen. USART2 bleibt bei 115200 Baud, 8N1. Für Format 35 ist kein USB-Replay möglich.
+2. **InitTest**, dann **Stand 15s** prüfen. Das Fahrzeug gegen Umfallen sichern. Die Sicherung darf während eines gültigen Laufs keine Kraft einleiten. B1 beendet den Versuch.
+3. **TOF Geometrie** mit ortsfester Radachse und senkrechtem Ziel bei 75 ±10 mm horizontal ab TOF bei 0° durchführen. Die neun Punkte von −10° bis +10° liefern die Abweichung zur mittleren Achsdistanz bei 0°. Die Firmware verwirft die Tabelle bei mehr als 3 mm Stichprobenstreuung je Punkt oder mehr als 5 mm Abweichung. Der Nullpunkt muss im Referenzfenster liegen. Ein neuer InitTest, Neustart oder neue Kalibrierung verwerfen die bisherige Tabelle. Nach Montageänderung oder Fahrzeugwechsel neu kalibrieren.
+4. Achse freigeben, Sicherung und Ziel beibehalten. **ReifenHyst** mit **Stufen ±4°** beginnen. Erst nach Prüfung des Verlaufs auf ±6° und ±8° steigern. Jede Auswahl fährt dreimal 0 → +A → −A → 0, im zweiten Zyklus mit umgekehrten Vorzeichen. Stufenabstand 0,5°, Sollrate 0,5°/s, Ruhe 500 ms. **Halt 3/5/7** durchläuft je einmal ±3°, ±5°, ±7° mit 3 s Ruhe. **H1 bis H4** fahren je einen Zyklus ±4° mit 0,5 / 1 / 2 / 4°/s. Die erreichbare Istgeschwindigkeit hängt von den Reifen und vom Treiber ab.
+5. Die Mechanikfreigabe verlangt anfangs ±0,2°, ab 6 s höchstens ±0,3°. Jede Haltezeit setzt höchstens 0,3° Sollabweichung und 0,3°/s gefilterte Drehrate voraus. Nach 4 s zusätzlicher Wartezeit bricht der Versuch ab. Im aktiven Test gelten zusätzlich 9° absolut, 1,5° Folgefehler, 150 ms ohne synchrones Messpaar und 480 s Gesamtdauer. Weg-, Treiber-, Gyro- und Taktwachen bleiben aktiv. `LEARN_TIRE=0` sperrt den Test. Fahr- und Standregler verwenden keine Reifenkompensation.
+6. Nur neue quittierte TOF-Werte werden mit MPU und Radpaar auf das TOF-Leseende bezogen. Beide Zeitabstände dürfen jeweils höchstens 7 ms betragen. Die optische Messzeit bleibt unbekannt. Die Korrektur ist linear interpoliert und gilt nur für die Reifenanalyse.
+7. Die CSV enthält die 49-ms-Proben, die TXT die Auswertung, `_Beginn.csv` die Ereignisse und die SVG die Kennlinie mit zentrierter Glättung. Ast 1 ist die Nullreferenz, 2 bis 4 sind die drei Teilbewegungen. Jede Richtung bezieht sich auf den Sollwinkelverlauf. Die Schwelle je Zyklus beträgt max(3 mm, 3·√2·σ) aus der Nullreferenz. Pro Ast werden der erste TOF-Hinweis und der erste mindestens fünf Proben und 180 ms lang bestätigte Ausschlag mit mindestens 1 mm gleichgerichtetem Achsweg getrennt ausgewiesen. Lücken über 70 ms unterbrechen die Bestätigung.
+8. `Rest_mm` ist Achsweg minus korrigiertem TOF-Weg. Auch Schrittverluste, Schlupf und Geometriefehler können dazu beitragen. `Play_Grad` ist ein Vergleichsmodell mit 1° angenommener Halbbreite. Der mittlere Zweigabstand in mm vergleicht die TOF-Wege in 0,5°-Klassen des Istwinkels. Kein Wert ändert die Reglerparameter. Die Drift der Haltephasen ist noch keine identifizierte Zeitkonstante.
+
+### V3.96 im Versuch
+
+Vor dem Start `LearnDist.cmd` öffnen und den **InitTest** abschließen. Für die Aufzeichnung gehören `LearnDist.ps1`, `Mechanik.ps1` und `Pruefstand.ps1` in denselben Ordner. Den Aufbau gegen Umfallen sichern.
+
+1. **Zentrierzeit**. Die Mechanik erhält je Ausrichtung bis zu 16 s Korrekturzeit. Einzelprofil und Serie senden während des Tests per DMA im Format 33. Der RAM hält nur die letzten Proben. Nach einem Ringumlauf ist ein erneuter Versand des ganzen Paars nicht mehr möglich. Die Bewegungsphasen werden im 7-ms-Raster gesendet, ruhige Abschnitte ausgedünnt.
+2. **Schrittfolge**. Oberhalb von 3° beträgt der Mindestabstand 70 ms, sonst 98 ms und unter 0,5° 147 ms. Beide Räder müssen ihr letztes Ziel erreicht haben.
+3. **Start**. Das Ziel bleibt ±0,2°. Ab 6 s darf das Freigabefenster ±0,8° betragen. Es sind weiterhin 500 ms Ruhe und gültige Freigabesignale erforderlich.
+4. **Rückstellung**. Nach dem Impuls sind bis zum Eintritt in ±3° mindestens 0,2° Fortschritt je 2 s erforderlich. Stillstand, Zeitüberschreitung und zu schnelle Bewegung beenden den Versuch. Während der Rückstellung gilt die Abschaltung bei ±12°. Danach gilt beim Zentrieren wieder die ±8°-Wache.
+5. **TOF Geometrie**. Radachse ortsfest lagern und eine feste senkrechte Fläche anvisieren. Drehknopf drücken und innerhalb von 60 s neun Winkel von −10° bis +10° in 2,5°-Schritten anfahren. Das TFT zeigt Soll und Ist in Hundertstelgrad. Je Punkt nach 200 ms Ruhe 20 frische Werte innerhalb ±0,4° und höchstens 2°/s halten. Die Auswertung vergleicht die Achsabstände mit dem Wert bei 0°. Es wird keine Korrektur gespeichert.
+6. **Serie A1 bis B2**. A1, B1, C1, C2, C3 und B2 fahren jeweils in beide Richtungen. Beim Anfahren und im Plateau gelten der Reihe nach 100, 100, 100, 75, 50 und 50 % Kd. Ab Bremsbeginn gelten 100 %. Vor der Serie die Einzelprofile am gesicherten Aufbau prüfen.
+7. **MPU Pendel**. Die Baugruppe um eine horizontale Achse oberhalb des Schwerpunkts frei aufhängen. Klein auslenken, mit dem Drehknopf starten und für 15 s frei schwingen lassen. Beide Prüfstandstests lassen die Motoren aus und senden anschließend Format 34. B1 bricht die Aufnahme ab. PowerShell schätzt Periode und Dämpfung aus dem Gyro. Für die Trägheitsmomente zusätzlich die tatsächlich pendelnde Masse mit `-Mass_kg` und den gemessenen Abstand der Aufhängung zum Schwerpunkt mit `-Pivot_mm` an `LearnDist.cmd` übergeben. Erforderlich sind mindestens vier Perioden mit höchstens 5 % relativer Streuung und ohne Amplitudenwachstum. Die Schätzung setzt ein starres, schwach ausgelenktes Pendel voraus.
+8. **Anschlussbeschleunigung**. Ab 3° Gegenneigung nach Bremsende wird bis 2.500 ms nach Impulsbeginn eine Beschleunigung für ±5 mm/s mit einer Verstärkung von 12/s und einer Begrenzung auf ±50 mm/s² protokolliert. Der Wert geht ausschließlich in die Diagnose ein. Das Protokoll enthält außerdem den Rückstellstatus.
+
+Ab V4.03 ist nur eine Firmware erforderlich. Die Strecke wird im Lernmenü vor dem Fahrtest gewählt.
+
+### Aktuelle Mechanikprofile ab V3.93
+
+| Profil | Anfahren und Bremsen jeweils | Plateau | Sollweg je Richtung |
+|---|---:|---:|---:|
+| A | 700 ms | 0 ms | 8,40 mm |
+| B | 700 ms | 420 ms | 13,44 mm |
+| C | 1.120 ms | 0 ms | 13,44 mm |
+
+**Start und Abschaltung unterscheiden.** Die ±8° gelten beim Eintritt in die automatische Ausrichtung. Erst nach der Zentrierung und der Ruheprüfung darf ein Impuls beginnen. Nach der kontrollierten Rückstellung vor M2 gilt wieder die 8°-Wache. Die 12° sind eine Abschaltschwelle im Mechanikversuch, kein Sollwinkel und keine nachgewiesene mechanische Kippgrenze. Das Fahrzeug für die Versuche gegen Umfallen sichern.
+
+Der Fahrversuch meldet seine Regleroption als `Fahrprofil Modus`. Die Auswertung liest auch ältere Protokolle mit `V388 Modus`.
 
 ## V3.87 - dyn.MassVert, Zentrierung und DMA
 
@@ -252,7 +388,7 @@ Die Regeln zur beidseitigen Uebernahme in dyn.MassVert aus V3.71 gelten weiter.
 
 Bei vollstaendiger Hardware steht **Learn ...** an erster Stelle.
 Empfohlene Reihenfolge nach dem Einschalten ist InitTest, Kippgrenze,
-Parameter, Stand 15s, dyn.MassVert und Fahrt -25mm. USB erneut steht
+Parameter, Stand 15s, dyn.MassVert und Fahrstrecke. USB erneut steht
 nach einer Uebertragung direkt vor Zurueck. Nur der erfolgreiche InitTest
 ist Voraussetzung fuer die weiteren Tests. Parameter bleiben frei zugaenglich.
 

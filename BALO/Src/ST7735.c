@@ -1339,7 +1339,7 @@ void tftPrint(char *st, int x, int y, int deg)
 		{
 			tftRotateChar(*st++, x, y, i, deg);
 		}
-        // V3.85: Bei 20 Zeichen in der letzten Menuezeile ist der
+        // Bei 20 Zeichen in der letzten Menuezeile ist der
         // Text vollstaendig. Nur vor einem weiteren Zeichen umbrechen.
         // Am unteren Rand abschneiden, nie warten oder das gesamte
         // Display loeschen. Den Bildschirmwechsel steuert der Aufrufer.

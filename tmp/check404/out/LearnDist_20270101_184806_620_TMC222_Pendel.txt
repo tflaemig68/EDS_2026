@@ -1,0 +1,6 @@
+﻿Bala-V4.04 TMC222 Pendel 2144
+Ergebnis: Pendel beendet
+Proben 2144 | groesster Abstand 7 ms
+Pendel 17 Perioden | T 0.8 s | f 1.25 Hz | Streuung 0 %
+Pendel logarithmisches Dekrement 0.07999 | Daempfungsgrad 0.01273
+Pendel J offen. -Mass_kg und -Pivot_mm fuer die pendelnde Baugruppe angeben.

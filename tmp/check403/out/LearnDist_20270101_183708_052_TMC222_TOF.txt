@@ -1,0 +1,9 @@
+﻿Bala-V4.03 TMC222 TOF 0
+Ergebnis: Start Abstand
+Proben 0 | groesster Abstand 0 ms
+Kalibrierung ohne Motorfreigabe
+Diagnose Ruhe ab 500 ms | laengste Zeit ueber 1,20 Grad 0 ms | MPU-Verlauf 0 Takte
+Diagnose Start Pitch 0 Grad | Gyro 0 Grad/s | letzte gueltige Achse 139 mm | Ziel 140..170 mm
+Diagnose Start gesperrt: MPU-Takte Pitch/Gyro 0/0 | TOF-Abfragen fehlend/Abstand 0/100
+Diagnose Fixierung Sperren/Fortsetzungen 0/0 | letzte Pruefung 0 ms | Differenz abs 0 Grad
+WARNUNG Teilmessung ohne Freigabe zur Identifikation.

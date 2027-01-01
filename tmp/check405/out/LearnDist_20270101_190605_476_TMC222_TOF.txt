@@ -1,0 +1,14 @@
+﻿Bala-V4.05 TMC222 TOF 0
+Ergebnis: TOF Ruhe fehlt
+Proben 0 | groesster Abstand 0 ms
+Kalibrierung Ende 6611 ms | Soll/Ist -10/-15.02 Grad | Spitze -15.02 Grad | L/R 120/121 Schritte
+Kalibrierung Pitch aus IC -13.4 Grad | MPU minus IC -1.62 Grad
+Kalibrierung letzter TOF 6590 ms | Pitch -14.9 Grad | Achse 153.812 mm
+Diagnose Ruhe ab 500 ms | laengste Zeit ueber 1,20 Grad 147 ms | MPU-Verlauf 180 Takte
+Diagnose Start Pitch 0.25 Grad | Gyro 0.03 Grad/s | letzte gueltige Achse 154 mm | Ziel 140..170 mm
+Diagnose Start gesperrt: MPU-Takte Pitch/Gyro 0/0 | TOF-Abfragen fehlend/Abstand 1/0
+Diagnose Fixierung Sperren/Fortsetzungen 1/0 | letzte Pruefung 4004 ms | Differenz abs 1.25 Grad
+Diagnose Ruhefenster 504 ms | Pitchhub 0.43 Grad | Gyro Mittel/Spitze -0.541/8.38 Grad/s | Pitchhub, Gyromittel, Gyrospitze | Zeitlimit 4000 ms
+Diagnose Verlauf | max abs Alpha 1 Grad/s^2 | RMS Acc/Gyro vor/nach 0.04/0.02 Grad
+Diagnose letzter MPU-Takt 6553 ms | Gyro/Acc/korr 0,08/0,12/0,1 Grad | BetaS 0,06 Grad | xS/Reserve 0,14/14,86 mm
+WARNUNG Teilmessung ohne Freigabe zur Identifikation.

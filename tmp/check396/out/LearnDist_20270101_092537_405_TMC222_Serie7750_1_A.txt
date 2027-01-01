@@ -1,0 +1,38 @@
+﻿Bala-V3.96 TMC222 7750 1 A 3038 7560 0 0 1438 -1303 30 450 12000
+Ergebnis: Impulse beendet
+USB 1438 von 1438 Proben
+MPU Intervalle 1437 | min/max 7/7 ms | <7 0 >7 0
+DMA USART2 Ring max 67/1023 Byte | Anlauf Kd 100 %
+TMC222 Serie 7750 | 1/6 | Paar A | Impulse beendet
+MPU max 7 ms | Takte >7 ms 0
+M1 Sperrzeit ms/Unterbrechungen | Pitch 1/5 | Gyro 2/6 | Rad 3/7 | Spitze 4/8
+M2 Sperrzeit ms/Unterbrechungen | Pitch 1/5 | Gyro 2/6 | Rad 3/7 | Spitze 4/8
+Profil A1 | Anlauf Kd 100 %
+Rueckstellung vor M2 | 0,000 bis 0,000 Grad | 1414 ms
+Diagnose M1 | 29 Takte | Mittel 50,00 mm/s2 | ohne Motorwirkung
+Diagnose M2 | 29 Takte | Mittel 50,00 mm/s2 | ohne Motorwirkung
+Zentrierung 1 | 0 bis 0 Grad | 3024 ms | 500 ms im Band +/-0.2 Grad ja | Ueberschwingen 0 Grad
+Zentrierung L/R-Paare 0 | Abstand Mittel - ms | volle Fenster 0
+M1 Nullfenster 500 ms | max. Betrag 120 mGrad
+M2 Nullfenster 500 ms | max. Betrag 150 mGrad
+M2 Abstand 4522 ms
+M1 Startpitch 0,000 Grad
+M1 Mittel Rad/Achse/TOF 0,00/0,00/0,00 mm | n 7/5 | Translation offen
+M1 Gegenneigung max 0,000 Grad | Ueberschwingen 0,000 Grad | Abklingen nach Bremsende 0 ms
+M1 Anfahren Kd 100 % | P/D RMS 0,000/0,000 mm/s | D-Integral 0,000 mm
+M1 Bremsen Kd 100 % | P/D RMS 0,000/0,000 mm/s | D-Integral 0,000 mm
+M1 Anfahren zu wenige synchrone Proben n=0
+M1 Bremsen zu wenige synchrone Proben n=0
+M1 Nachlauf zu wenige synchrone Proben n=0
+M1 TOF vor Start | Sigma 0,00 mm | n=11
+M1 Radantwort unter 0,50 mm, keine Kopplung bestimmbar
+M2 Startpitch 0,000 Grad
+M2 Mittel Rad/Achse/TOF 0,00/0,00/0,00 mm | n 6/4 | Translation offen
+M2 Gegenneigung max 0,000 Grad | Ueberschwingen 0,000 Grad | Abklingen nach Bremsende 0 ms
+M2 Anfahren Kd 100 % | P/D RMS 0,000/0,000 mm/s | D-Integral 0,000 mm
+M2 Bremsen Kd 100 % | P/D RMS 0,000/0,000 mm/s | D-Integral 0,000 mm
+M2 Anfahren zu wenige synchrone Proben n=0
+M2 Bremsen zu wenige synchrone Proben n=0
+M2 Nachlauf zu wenige synchrone Proben n=0
+M2 TOF vor Start | Sigma 0,00 mm | n=10
+M2 Radantwort unter 0,50 mm, keine Kopplung bestimmbar

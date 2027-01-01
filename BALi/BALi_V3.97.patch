@@ -1,0 +1,1486 @@
+--- a/BALO/Src/balancer_t.c
++++ b/BALO/Src/balancer_t.c
+@@ -303,6 +303,7 @@
+  */
+ static void BalancerInit(Balancer_t *b) {
+     // Nur beim Einschalten initialisieren, beim Menuewechsel behalten.
++    b->tireTest=0;
+     b->learnDrive=b->learnMechanics=false;
+     b->mechBase[0]=b->mechBase[1]=0;
+     b->mechanicsStart=0;
+@@ -1048,6 +1049,8 @@
+     bool level=b->learnCatchTicks>=20 && !b->pitchAligned;
+     if (b->learnMechanics && b->mechanicsActive)
+         level=!b->mechSecondMs && now-b->mechanicsStart>=MECH_OBSERVE_MS;
++    bool sweep=b->tireTest && b->learnMechanics && b->mechanicsActive;
++    if (sweep) level=true; // Die Winkelwache oben nutzt immer den echten Pitch.
+     b->levelStep=0;
+     uint32_t stepWait=LEVEL_STEP_MS;
+     uint32_t trimWindow=LEVEL_WINDOW_MS;
+@@ -1072,7 +1075,9 @@
+         // Eine Spitze sperrt sofort neue Ziele, ein begonnenes L/R-Paar
+         // darf fertig werden. Dauerhafte Ueberschreitung stoppt beide Raeder.
+         b->levelOver=rate>MECH_GYRO_PEAK ? (b->levelOver ? b->levelOver+ms : 1u) : 0u;
+-        b->levelQuiet=rate<=LEVEL_QUIET_DPS ? (b->levelQuiet ? b->levelQuiet+ms : 1u) : 0u;
++        float quietLimit=sweep && b->tireTest==8 ? 6.0f : LEVEL_QUIET_DPS;
++        if (rate>quietLimit) b->levelQuiet=0;
++        else if (b->levelQuiet<=1000u) b->levelQuiet=b->levelQuiet ? b->levelQuiet+ms : 1u;
+         // Rueckstellung endet einmalig bei 3 Grad. Kein erneutes Oeffnen
+         // der Grenze bei anschliessendem Wegkippen. Die 12-Grad-Wache
+         // in LearnAngleStop und die Gyrowache bleiben stets aktiv.
+@@ -1087,7 +1092,7 @@
+             b->returnCheck=now;
+             b->returnAngle=fabsf(deg);
+         }
+-        if ((!b->mechReturn && fabsf(deg)>LEARN_START_LIMIT_DEG) || b->levelOver>LEVEL_OVER_MS) {
++        if ((!sweep && !b->mechReturn && fabsf(deg)>LEARN_START_LIMIT_DEG) || b->levelOver>LEVEL_OVER_MS) {
+             b->motion.fault=b->levelOver<=LEVEL_OVER_MS ? "Zentrierung Winkel" : "Zentrierung Gyro";
+             return;
+         }
+@@ -1096,12 +1101,23 @@
+         float band=MECH_LEVEL_DEG;
+         if (b->learnMechanics) {
+             trimWindow=MECH_TRIM_MS;
+-            if (now-b->levelStart>=LEVEL_WINDOW_MS) band=MECH_RELAX_DEG;
++            if (now-b->levelStart>=LEVEL_WINDOW_MS) band=b->tireTest ? 0.30f : MECH_RELAX_DEG;
+             if (fabsf(deg)>MECH_FINE_ENTRY_DEG) stepWait=MECH_COARSE_MS;
+             if (b->mechReturn && now-b->levelStart>=trimWindow) {
+                 b->motion.fault="Rueckweg Timeout";
+                 return;
+             }
++        }
++        // Getrennte Wachen fuer den Prueflauf. Ein voller Mikroschritt
++        // entspricht nominal 0,1125 Grad. Kein Aufholen verpasster Takte.
++        if (sweep) {
++            if (!isfinite(b->tireRefDeg) || fabsf(b->tireRefDeg)>8.01f ||
++                fabsf(deg-b->tireRefDeg)>1.5f || fabsf(deg)>=9.0f) {
++                b->motion.fault="Reifen Folgefehler";
++                return;
++            }
++            deg-=b->tireRefDeg;
++            trimWindow=TIRE_TEST_LIMIT_MS;
+         }
+         bool window=now-b->levelStart<trimWindow;
+         // Beide Treiber muessen das vorige Ziel erreicht haben. Bei
+@@ -1109,10 +1125,14 @@
+         // Bei Annaeherung weder nachschieben noch nur aufgrund
+         // einer Prognose umkehren. Die Freigabe bewertet immer den Istwert.
+         if (fabsf(deg)<LEVEL_FINE_DEG) stepWait=LEVEL_FINE_MS;
++        // Bei schnellen Rampen darf der Filter bis 6 Grad/s folgen.
++        // Die unabhaengige 24-Grad/s-Wache bleibt unveraendert.
++        if (sweep) stepWait=b->tireTest==8 ? 21u : b->tireTest==7 ? 35u : 70u;
+         float predicted=deg+(b->learnMechanics ? stepWait*0.001f : 0.098f)*b->gyro98;
+         // Innerhalb des erweiterten Bandes die letzte Ruhezeit reservieren.
+         float aim=(b->learnMechanics && now-b->levelStart+MECH_SETTLE_MS<trimWindow)
+                   ? MECH_LEVEL_DEG : band;
++        if (sweep) aim=0.105f; // knapp ein Mikroschritt gegen Pendeln
+         bool needed=isfinite(predicted) && (deg>0 ? predicted>aim : predicted<-aim);
+         if (window && needed && now-b->levelLast>=stepWait &&
+             b->diagL.target==b->levelTarget && b->diagR.target==b->levelTarget &&
+@@ -1129,9 +1149,11 @@
+             (!(fabsf(b->gyro98)<=3) ? 2u : 0u) |
+             (!(fabsf(b->wheel98)<=2) ? 4u : 0u) |
+             (fabsf(b->learnEffectiveD)>MECH_GYRO_PEAK ? 8u : 0u);
++        // Die M2-Statistik hat 16-Bit-Zeiten. Im mehrminuetigen
++        // Reifenversuch gibt es nach der Nullfreigabe kein M2.
+         unsigned dir=b->mechanicsActive;
+         b->gateNow=0;
+-        for (unsigned i=0;i<4;i++) {
++        for (unsigned i=0;!sweep && i<4;i++) {
+             if (mask & (1u<<i)) {
+                 b->gateMs[dir][i]+=ms;
+                 if (b->gateGood[i]) b->gateBreaks[dir][i]++;
+@@ -1154,7 +1176,10 @@
+         b->gateNow=31;
+         for (unsigned i=0;i<4;i++) b->gateGood[i]=0;
+     }
+-    if (b->learnMechanics && b->mechanicsActive) {
++    if (sweep) {
++        // Kein A/B/C-Impuls und keine Rueckkopplung des Reifenmodells.
++        target=b->levelTarget;
++    } else if (b->learnMechanics && b->mechanicsActive) {
+         // Solltempo direkt im Radkreis nachfuehren.
+         // Profilableitung mit realem dt, feste 100 % nur im Mechaniktest.
+         uint32_t age=b->pIMU->sampleMs-b->mechanicsStart;
+@@ -1992,7 +2017,7 @@
+     bool fresh = tof->TOF_measuringage == 0;
+     // Nur ein erfolgreich gelesenes und quittiertes Data-Ready-Ereignis.
+     // Der Sensor liefert keinen eigenen optischen Zeitstempel.
+-    if (fresh && b->TaskMode==M_LearnDistCtrl && b->learnDrive && b->pIMU->clockMs)
++    if (fresh && b->TaskMode==M_LearnDistCtrl && (b->learnDrive || b->tireTest) && b->pIMU->clockMs)
+         b->learnTofMs=*b->pIMU->clockMs;
+     if (!fresh && !b->followingObject) return;
+     uint16_t rawDist = tof->distanceFromTOF;
+@@ -2016,7 +2041,7 @@
+     if (!ReadBalancePosition(b, b->pStepL, &left) ||
+         !ReadBalancePosition(b, b->pStepR, &right)) return;
+     b->drivePositionFault = false;
+-    if (fresh && b->TaskMode==M_LearnDistCtrl && b->learnDrive && b->pIMU->clockMs) {
++    if (fresh && b->TaskMode==M_LearnDistCtrl && (b->learnDrive || b->tireTest) && b->pIMU->clockMs) {
+         b->learnPairMs=*b->pIMU->clockMs;
+         b->learnTofNew=true;
+     }
+--- a/BALO/Inc/balancer_t.h
++++ b/BALO/Inc/balancer_t.h
+@@ -47,7 +47,7 @@
+ #error "Invalid LEARN_388_MODE"
+ #endif
+ // Alle Regleroptionen verwenden dieselbe Firmware und dasselbe Messformat.
+-#define SW_Version "Bala-V3.96"
++#define SW_Version "Bala-V3.97"
+ #if LEARN_388_MM == 5 && LEARN_388_MODE == 3
+ #define LEARN_RAMP_MS 250u
+ #define LEARN_CRUISE_MS 150u
+@@ -88,7 +88,7 @@
+ #define LEARN_ROT_BLEND 0.25f
+ #define LEARN_ROT_D_MAX 0.40f
+ 
+-// Balancer 2026 Rev. 1.1, X nach vorn. Hebelarme ab Radachse,
++// Balancer 2026 Rev. 1.6, X nach vorn. Hebelarme ab Radachse,
+ // Y ab Boden. Unbelastete Achshoehe 55 mm und Raddurchmesser laut Tabelle 110 mm.
+ // MPU laut Masslinie 65 mm, die 80-mm-Masslinie gehoert zum Schwerpunkt.
+ #define WHEEL_DIAMETER_MM 110.0f
+@@ -103,7 +103,7 @@
+ #define MPU_ARM_MM        65.0f
+ #define MPU_Y_MM          (AXLE_HEIGHT_MM + MPU_ARM_MM)
+ #define TOF_X_MM          80.0f
+-// Rev. 1.1: TOF 60 mm ueber der Achse, unbelastet 115 mm ueber Boden.
++// Rev. 1.6: TOF 60 mm ueber der Achse, unbelastet 115 mm ueber Boden.
+ #define TOF_ARM_MM        60.0f
+ #define TOF_Y_MM          (AXLE_HEIGHT_MM + TOF_ARM_MM)
+ #define TOF_MOUNT_DEG     (-19.0f)
+@@ -425,6 +425,9 @@
+     // Profilnull in echten IC-Schritten. Keine Zaehler zuruecksetzen.
+     int16_t mechBase[2];
+     float mechZero;
++    // Nur ReifenHyst benutzt den Zentrierpfad mit bewegter Referenz.
++    uint8_t tireTest; // 0 aus, 1..3 Stufen, 4 Relaxation, 5..8 Rampen
++    float tireRefDeg;
+     bool learnMechanics; // eigener Versuch ohne Kippimpuls
+     bool mechanicsActive; // getrennt vom Zeitstempel wegen SysTick-Ueberlauf
+     uint32_t mechanicsStart; // absoluter MPU-Zeitstempel
+@@ -592,6 +595,10 @@
+ #define MECH_RELAX_DEG 0.80f
+ #define MECH_TRIM_MS 16000u
+ #define MECH_COARSE_MS 70u
++#ifndef LEARN_TIRE
++#define LEARN_TIRE 1  // 0 sperrt die Versuche, Fahrregler unveraendert
++#endif
++#define TIRE_TEST_LIMIT_MS 480000u
+ #define MECH_FINE_ENTRY_DEG 3.0f
+ #define MECH_PROGRESS_MS 2000u
+ #define MECH_PROGRESS_DEG 0.20f
+--- a/BALi/Inc/learnDistCtrl.inc
++++ b/BALi/Inc/learnDistCtrl.inc
+@@ -94,6 +94,7 @@
+ {
+     // Jedes Paar hat seinen eigenen Puffer und vollen Nachlauf.
+ 
++    if (b->tireTest) return TIRE_TEST_LIMIT_MS;
+     if (b->learnMechanics)
+         return (zero.mechanicsMs ? zero.mechanicsMs : MECH_SERIES_START_MS)+MECH_TAIL_MS+
+                (b->mechSecondMs ? b->mechSecondMs : b->mechSlotMs);
+@@ -159,6 +160,7 @@
+ }
+ #include "learnExport.inc"
+ #include "learnBench.inc"
++#include "learnTire.inc"
+ 
+ // In beiden Versuchen dieselbe ungerundete horizontale Distanz.
+ // Die 3-mm-Randzone darf nur den Countdown erhalten, nie freigeben.
+@@ -257,12 +259,13 @@
+         return NULL;
+     }
+     unsigned first=logCount-1;
+-    while (first && ms-logRows[(first)%DIAG_COUNT].ms<1500u) --first;
++    // Im Langlauf nur Zeitdifferenzen im lokalen 16-Bit-Ring bilden.
++    while (first && logCount-first<DIAG_COUNT && (uint16_t)(ms-logRows[first%DIAG_COUNT].ms)<1500u) --first;
+     const LearnRow *start=&logRows[(first)%DIAG_COUNT];
+     // Bei spaetem Abfangen auch im letzten 7-ms-Takt pruefen. Der
+     // letzte regulaere 49-ms-Takt kann vor dem vollen Fenster liegen.
+     if (ms-zero.stableSince<1500u) return NULL;
+-    if (start->ms<zero.stableSince) start=&logRows[(++first)%DIAG_COUNT];
++    if (ms-(uint16_t)(ms-start->ms)<zero.stableSince) start=&logRows[(++first)%DIAG_COUNT];
+     // Eine ruhige statische Schraeglage vor der Fahrt zulassen.
+     // Die Freigabe bleibt enger als das Fahrfenster. Eine sinusfoermige
+     // Bewegung mit 5 Grad Spitze hat rund 3,54 Grad Standardabweichung.
+@@ -315,7 +318,7 @@
+     // 25 mm/s sind geplant. Nur die Abweichung vom Sollweg
+     // im selben Zeitfenster pruefen. Im Stand bleibt die alte Grenze.
+     float expected=LearnPathAt(ms)-LearnPathAt(start->ms);
+-    if (fabsf(measured-expected)>0.015f*(ms-start->ms)) {
++    if (fabsf(measured-expected)>0.015f*(uint16_t)(ms-start->ms)) {
+         // Gleiche Abschaltschwelle. Fehlender Rueckweg bei
+         // ruhender Achse ist von falscher Richtung/Tempo zu trennen.
+         if (expected<0 && measured>expected && measured<=1.0f)
+@@ -541,14 +544,17 @@
+     bool fault = learn.faultLeft || learn.faultRight;
+     if (fault) message = "Treiber pruefen";
+     if (serialTx.active) {
+-        SeriesEnd(b,message);
++        if (b->tireTest) {
++            SeriesLine("Ergebnis: %s",message);
++            SeriesLine("END BALi %lu",(unsigned long)tire.rows);
++        } else SeriesEnd(b,message);
+         SeriesClose();
+         seriesDelivered=!serialTx.error;
+         // Bei Sendefehler den letzten Block erst im Stand erneut senden.
+         if (serialTx.error) message="USART Fehler";
+     }
+     // Nach Motorstopp die Statusfarbe des Treibers gezielt ersetzen.
+-    setLED((!strcmp(message,"InitTest OK") || !strcmp(message,"Impulse beendet") || !strcmp(message,"Mechanik beendet") || !strcmp(message,"Standtest beendet") || !strcmp(message,"Fahrtest beendet") || !strcmp(message,"Kippziel erreicht")) ? GREEN : RED);
++    setLED((!strcmp(message,"Reifen beendet") || !strcmp(message,"InitTest OK") || !strcmp(message,"Impulse beendet") || !strcmp(message,"Mechanik beendet") || !strcmp(message,"Standtest beendet") || !strcmp(message,"Fahrtest beendet") || !strcmp(message,"Kippziel erreicht")) ? GREEN : RED);
+     LearnDisplay("Ergebnis_Loeschen", NULL, 0);
+     LearnDisplay("Ergebnis_Status", message, 0);
+     // Diagnose erst nach Motorstopp. Radwerte stammen aus den Treiberzaehlern.
+@@ -591,6 +597,17 @@
+     // Nach Motorstopp das Ergebnis fuer die erneute Ausgabe aufbewahren.
+     LearnDisplay("Ergebnis_Bedienung", "USB sendet...", 112);
+     snprintf(logResult, sizeof logResult, "%s", message);
++    if (b->tireTest) {
++        // Format 35 ist ein Live-Strom, kein Replay aus dem 15-s-Ring.
++        if (serialTx.error) snprintf(logResult,sizeof logResult,"DMA Daten fehlen");
++        seriesDelivered=learnReplay=learn.resultPending=false;
++        b->tireTest=b->mechSeries=0;
++        b->TaskMode=M_LearnDistCtrl;
++        tftFillScreen(tft_BLACK);
++        LearnMenuOpen();
++        tftPrintColor(logResult,0,112,tft_CYAN);
++        return;
++    }
+     LearnSendResult(b);
+ }
+ 
+@@ -693,7 +710,8 @@
+     }
+     if (!initTestOnly)
+         LearnDisplay("Null",b->learnMechanics ? "16s +/-0.2 bis 0.8" : "Auto 6s +/-0.2 Grad",64);
+-    if (b->mechSeries) {
++    if (b->tireTest) LearnDisplay("Reifen",tireNames[b->tireTest-1],0);
++    else if (b->mechSeries) {
+         char label[22];
+         snprintf(label,sizeof label,"%u/%u %c D%u%%",b->mechSeries,b->mechTotal,'A'+b->mechProfile,b->mechKdPct);
+         LearnDisplay("Serie",label,0);
+@@ -855,11 +873,12 @@
+ 
+ // Tests starten direkt mit den zuletzt bestaetigten RAM-Werten.
+ // Erst passive Messungen, dann Parameter und motorisierte Versuche.
+-enum { LM_INIT, LM_PARAMS, LM_STAND, LM_TOFCAL, LM_PEND, LM_MECH, LM_DRIVE, LM_USB, LM_BACK };
+-static int LearnY(int i) { return 2+12*i; }
++enum { LM_INIT, LM_PARAMS, LM_STAND, LM_TOFCAL, LM_PEND, LM_TIRE, LM_MECH, LM_DRIVE, LM_USB, LM_BACK };
++static bool chooseTire;
++static int LearnY(int i) { return 1+12*i; }
+ static void LearnMenuOpen(void)
+ {
+-    chooseKd=choosePair=false;
++    chooseTire=chooseKd=choosePair=false;
+     learnMenuOpen=true;
+     learnChoice=-1;
+     setRotaryPosition(0);
+@@ -870,7 +889,7 @@
+         [LM_INIT]=initTestPassed ? "InitTest OK" : "InitTest zuerst",
+         [LM_PARAMS]="Parameter", [LM_STAND]="Stand 15s",
+         [LM_TOFCAL]="TOF Geometrie", [LM_PEND]="MPU Pendel",
+-        [LM_MECH]="dyn.MassVert", [LM_DRIVE]=
++        [LM_TIRE]="ReifenHyst", [LM_MECH]="dyn.MassVert", [LM_DRIVE]=
+ #if LEARN_388_MODE == 2
+         "Kipp-Test",
+ #elif LEARN_388_MODE == 1
+@@ -889,13 +908,17 @@
+         if (initTestOnly && initTestPassed) snprintf(msg,sizeof msg,"Bias %+ld mGrad/s",lroundf(1000*vehicle->bias));
+         // Die getrennten Gyro- und Winkelmeldungen passen direkt.
+         else snprintf(msg,sizeof msg,"%.20s",logResult);
+-        tftPrintColor(msg,0,112,tft_CYAN);
++        // Zehn Zeilen mit 12 Pixeln. Status statt USB-Text, wenn
++        // die letzte Zeile fuer Zurueck gebraucht wird.
++        char caption[19];
++        snprintf(caption,sizeof caption,"USB %.14s",msg);
++        tftPrintColor(caption,16,LearnY(LM_USB),tft_CYAN);
+     }
+ }
+ 
+ static void LearnMenuTick(Balancer_t *b)
+ {
+-    int count=choosePair ? (chooseKd ? 4 : MECH_PROFILES+2) : (learnReplay ? LM_BACK+1 : LM_BACK);
++    int count=chooseTire ? 9 : choosePair ? (chooseKd ? 4 : MECH_PROFILES+2) : (learnReplay ? LM_BACK+1 : LM_BACK);
+     int choice=(getRotaryPosition()%count+count)%count;
+     if (learnChoice!=choice) {
+         if (learnChoice>=0) tftPrint(" ",0,LearnY(learnChoice),0);
+@@ -903,6 +926,29 @@
+         learnChoice=choice;
+     }
+     if (!getRotaryPushButton()) return;
++    if (chooseTire) {
++        if (choice==8) { tftFillScreen(tft_BLACK); LearnMenuOpen(); return; }
++        b->tireTest=choice+1;
++        b->tireRefDeg=0;
++        memset(&tire,0,sizeof tire);
++        b->mechSeries=b->mechTotal=1;
++        b->mechProfile=0;
++        b->mechKdPct=100;
++        chooseTire=false;
++        choice=LM_TIRE;
++        count=LM_BACK+1;
++    } else if (choice==LM_TIRE && !choosePair && initTestPassed) {
++        if (!LEARN_TIRE || tireCal.owner!=vehicle || tireCal.mount!=vehicle->params.mountCdeg) {
++            tftPrintColor(LEARN_TIRE ? "TOF zuerst" : "Test aus  ",16,LearnY(LM_TIRE),tft_RED);
++            return;
++        }
++        chooseTire=true;
++        learnChoice=-1;
++        setRotaryPosition(0);
++        tftFillScreen(tft_BLACK);
++        for (int i=0;i<9;i++) tftPrint((char *)tireNames[i],12,LearnY(i),0);
++        return;
++    }
+     // Beim Einzelprofil folgt nach A..C die Kd-Auswahl.
+     // Zurueck veraendert weder Profil noch Daten fuer USB erneut.
+     if (choosePair) {
+@@ -960,13 +1006,15 @@
+         else LearnSendResult(b);
+         return;
+     }
++    if (choice==LM_TOFCAL || choice==LM_INIT) tireCal.owner=NULL;
++    if (choice!=LM_TIRE) b->tireTest=0;
+     if (choice==LM_TOFCAL || choice==LM_PEND) {
+         BenchBegin(b,choice==LM_TOFCAL ? BENCH_TOF : BENCH_PENDULUM);
+         return;
+     }
+     benchTest.kind=BENCH_NONE;
+     initTestOnly=choice==LM_INIT;
+-    b->learnMechanics=choice==LM_MECH;
++    b->learnMechanics=choice==LM_MECH || choice==LM_TIRE;
+     if (!b->learnMechanics) b->mechSeries=0;
+     b->learnDrive=choice==LM_DRIVE;
+     if (initTestOnly) initTestPassed=false;
+@@ -1302,7 +1350,7 @@
+         if (b->mechSeries) {
+             SeriesOpen();
+             if (serialTx.error) { LearnFinish(b,"DMA Start"); return; }
+-            SeriesBegin();
++            if (b->tireTest) TireBegin(b); else SeriesBegin();
+         }
+         logTrials = 1;
+         learn.base[0]=b->pStepL->resetCalls;
+@@ -1370,6 +1418,10 @@
+         LearnFinish(b, b->TaskMode==M_LearnDistCtrl && b->learnMechanics ?
+                        (b->mechanicsActive ? "pitchKipp" : "Zentrierung Winkel") : "Lernlauf gestoppt");
+         return;
++    }
++    if (b->tireTest) {
++        const char *fault=TireAdvance(b);
++        if (fault) { LearnFinish(b,fault); return; }
+     }
+     learn.peakPitch = fmaxf(learn.peakPitch, fabsf(b->pIMU->pitch));
+     // MPU und Stellbefehl jeden Pitch-Takt sichern. Keine zusaetzlichen
+@@ -1426,7 +1478,7 @@
+     LearnRecord(b,outer && b->followingObject);
+     if (logOverflow) { LearnFinish(b,"Puffer voll"); return; }
+     // Letztes gueltiges Radpaar auch bei sofortigem Stopp sichern.
+-    uint32_t ms=logRows[(logCount-1)%DIAG_COUNT].ms;
++    uint32_t ms=b->pIMU->sampleMs-learn.started;
+     // Modus 3 regelt auch nach 850 ms weiter. Nach der letzten
+     // Rampe bleibt der Zielweg konstant. LearnCascade fuehrt den Restweg
+     // mit begrenzter Geschwindigkeit nach, bis zwei Fenster bestaetigen.
+@@ -1450,10 +1502,10 @@
+         LearnFinish(b,side ? "Vorlauf rechts" : "Vorlauf links");
+         return;
+     }
+-    bool complete=logRows[(logCount-1)%DIAG_COUNT].ms>=LearnDuration(b);
++    bool complete=ms>=LearnDuration(b);
+     if (outer || complete)
+     {
+-        const char *reason=LearnWatch(b,logRows[(logCount-1)%DIAG_COUNT].ms);
++        const char *reason=LearnWatch(b,ms);
+         if (b->wheelDtMs>150) reason="Radtakt fehlt";
+         if (fabsf(zero.path)>LEARN_PATH_LIMIT(b)) reason="Achse absolut";
+         // Auch das synchrone 49-ms-Paar pruefen, zusaetzlich zum
+@@ -1470,6 +1522,14 @@
+     }
+     if (b->mechSeries) {
+         if (serialTx.error) { LearnFinish(b,"USART Fehler"); return; }
++        if (b->tireTest) {
++            if (outer && b->followingObject) TireSample(b,ms);
++            if (serialTx.error) LearnFinish(b,"USART Fehler");
++            else if (ms>tire.lastRead+150u) LearnFinish(b,"Reifen TOF Takt");
++            else if (complete) LearnFinish(b,"Reifen Zeitgrenze");
++            else if (tire.done) LearnFinish(b,"Reifen beendet");
++            return;
++        }
+         SeriesSample(b,logCount-1,pairCount-logRows[(logCount-1)%DIAG_COUNT].pair);
+         if (serialTx.error) { LearnFinish(b,"USART Fehler"); return; }
+         if (complete || b->mechSkip) {
+--- a/BALi/Inc/learnBench.inc
++++ b/BALi/Inc/learnBench.inc
+@@ -55,11 +55,13 @@
+     learnReplay=true;
+     tftFillScreen(tft_BLACK);
+     LearnMenuOpen();
+-    if (serialTx.error || logFailed) tftPrintColor("USB erneut",0,112,tft_RED);
++    if (serialTx.error || logFailed) tftPrintColor("USB erneut",16,97,tft_RED);
+ }
+ 
++static bool TireCalibrate(void);
+ static void BenchFinish(const char *result)
+ {
++    if (benchTest.kind==BENCH_TOF && benchTest.n==180 && !TireCalibrate()) result="TOF Kalibrierung";
+     snprintf(logResult,sizeof logResult,"%s",result);
+     BenchSend();
+ }
+--- a/BALi/LearnDist.ps1
++++ b/BALi/LearnDist.ps1
+@@ -75,11 +75,11 @@
+         !$samples[0].PSObject.Properties['GyroZ_Eff_Grad_s']) { return }
+     $de=[Globalization.CultureInfo]::GetCultureInfo('de-DE')
+     # V3.94: Mechanik allein darf nach der Feinzentrierung weiter starten.
+-    $relax=$samples[0].Firmware -in 'V3.94','V3.95','V3.96' -and
++    $relax=$samples[0].Firmware -in 'V3.94','V3.95','V3.96','V3.97' -and
+         ($samples[0].PSObject.Properties['SerieNr'] -or $samples[0].Profil -eq 'Mechanik')
+-    $bins=if ($samples[0].Firmware -in 'V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {14} else {7}
++    $bins=if ($samples[0].Firmware -in 'V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {14} else {7}
+     # V3.87: Jedes Zentrierfenster separat, auch bei einem Abbruch.
+-    if ($samples[0].Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++    if ($samples[0].Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+         $begin=$null; $index=0
+         for ($i=0;$i -le $samples.Count;$i++) {
+             if ($i -lt $samples.Count -and [string]$samples[$i].Zentrierschritt -ne '') {
+@@ -90,8 +90,8 @@
+                 $last=[int]$samples[$i].ms
+                 $band=0.2
+                 if ($relax) {
+-                    $delay=if ($index -eq 1 -or $samples[0].Firmware -eq 'V3.96') {6000} else { [Math]::Min(6000,9200-[int]$samples[0].MechanikStart_ms) }
+-                    if ($last-$begin -ge $delay) { $band=if ($samples[0].Firmware -eq 'V3.96') {0.8} else {0.6} }
++                    $delay=if ($index -eq 1 -or $samples[0].Firmware -in 'V3.96','V3.97') {6000} else { [Math]::Min(6000,9200-[int]$samples[0].MechanikStart_ms) }
++                    if ($last-$begin -ge $delay) { $band=if ($samples[0].Firmware -in 'V3.96','V3.97') {0.8} else {0.6} }
+                 }
+                 if ([Math]::Abs($pitch) -gt $band) { $inBand=$null }
+                 elseif ($null -eq $inBand) { $inBand=$last }
+@@ -153,7 +153,7 @@
+     if (!$Compact) { Write-Host $report; return }
+     foreach ($line in ($report -split '\r?\n')) {
+         if ($script:screenLines -ge 17) { break }
+-        if ($line -match '^(Kalibrierung|Pendel |Diagnose |Rueckstellung |Bala-|Ergebnis|Profil |Versuche|Mechanik ab|Balance Pitch Mittel|Balance Pitch 1 bis|Begrenzte Takte|Fahrzeug |USB |DMA |MPU Intervalle|MPU max|WARNUNG|M[12] (Mittel Rad|Nullfenster|Startpitch|Rad ab|Gegenneigung|Sperrzeit)|Keine Profilfreigabe|Startphase|Reset L/R|Gyro Z Offset|Zentrierung|M2 Wartezeit)') {
++        if ($line -match '^(Reifen |Kalibrierung|Pendel |Diagnose |Rueckstellung |Bala-|Ergebnis|Profil |Versuche|Mechanik ab|Balance Pitch Mittel|Balance Pitch 1 bis|Begrenzte Takte|Fahrzeug |USB |DMA |MPU Intervalle|MPU max|WARNUNG|M[12] (Mittel Rad|Nullfenster|Startpitch|Rad ab|Gegenneigung|Sperrzeit)|Keine Profilfreigabe|Startphase|Reset L/R|Gyro Z Offset|Zentrierung|M2 Wartezeit)') {
+             Write-BaliCompact $line
+         }
+     }
+@@ -195,7 +195,7 @@
+             $row = $pending.Substring($pos, $end - $pos).TrimEnd([char]13)
+             $pos = $end + 1
+             # B1 darf auch direkt nach einer abgebrochenen Teilzeile kommen.
+-            if ($row -cmatch 'BEGIN BALi (?:[1-9]|1[0-9]|2[0-9]|3[01234])$') {
++            if ($row -cmatch 'BEGIN BALi (?:[1-9]|1[0-9]|2[0-9]|3[012345])$') {
+                 $row = $Matches[0]
+                 # Ein erneutes BEGIN trennt defekte Fragmente strikt vom Folgetest.
+                 if ($lines) {
+@@ -616,7 +616,7 @@
+     # V3.45: Nur fuer bekannte TMC222-Parameter die Stromzustaende schaetzen.
+     # Format 29 und die Rohdaten der V3.43/44 bleiben unveraendert.
+     # V3.50: Normalstrom und ein zusaetzliches Bit pro Motorbefehl.
+-    $v351=$summary[0] -like 'Bala-V3.5[123456789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++    $v351=$summary[0] -like 'Bala-V3.5[123456789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+     $v350=$v351 -or $summary[0] -like 'Bala-V3.50 *'
+     # V3.51: H ist pro Lauf konstant. Alte Messungen ohne Sperre entsprechen H=1.
+     $hyst=1
+@@ -629,19 +629,19 @@
+         if (!$v351 -and $hyst -ne 2) { throw 'V3.50 erwartet H=2.' }
+     }
+     # V3.52: Die Kennung trennt auch fruehe V3.52-Mitschnitte ohne Kaskade.
+-    $v357=$summary[0] -like 'Bala-V3.5[789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++    $v357=$summary[0] -like 'Bala-V3.5[789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+     $filterMs=if ($v357) { 0 } else { 150 }
+     $extended25=$summary -ccontains "Rueck25 | Kx100 100 | Kv1000 50 | PitchMax_mdeg 500 | Filter_ms $filterMs"
+     # V3.59: Der Freigabetakt gehoert noch zum Kippimpuls.
+-    $v359=$summary[0] -like 'Bala-V3.59 *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++    $v359=$summary[0] -like 'Bala-V3.59 *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+     # V3.61: Vorherige Profilvarianten weiterhin unveraendert einlesen.
+-    $v361=$summary[0] -like 'Bala-V3.6[123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
+-    $v368=$summary[0] -like 'Bala-V3.6[89] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++    $v361=$summary[0] -like 'Bala-V3.6[123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
++    $v368=$summary[0] -like 'Bala-V3.6[89] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+     $lastProof=$lastProofMs=$lastPitchCmd=0
+     $proofSeen=$false
+-    $v364=$summary[0] -like 'Bala-V3.6[456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++    $v364=$summary[0] -like 'Bala-V3.6[456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+     $dPct=100; $caughtTip=$false
+-    $v362=$summary[0] -like 'Bala-V3.6[23456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++    $v362=$summary[0] -like 'Bala-V3.6[23456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+     $pdMax=if ($v361) { 35.0 } else { 8.0 }
+     if ($v361 -and !$v362 -and $summary -cnotcontains 'Impuls 1500 um | 250 ms | Delta 800 mGrad | Freigabe 500..1500 mGrad') {
+         throw 'V3.61 Impuls- oder Freigabedaten fehlen.'
+@@ -652,8 +652,8 @@
+     $inner=$false
+     $pathTrim=$previousProfile=0.0
+     $reverse25=$extended25 -and $profile -eq 'Fahrt'
+-    $v353=$summary[0] -like 'Bala-V3.5[3456789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
+-    $v356=$summary[0] -like 'Bala-V3.5[6789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++    $v353=$summary[0] -like 'Bala-V3.5[3456789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
++    $v356=$summary[0] -like 'Bala-V3.5[6789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+     if ($v356) {
+         $filterInfo=@($summary | Where-Object { $_ -like 'Notch Prozent *' })
+         if ($filterInfo.Count -ne 1 -or $filterInfo[0] -cnotmatch '^Notch Prozent (\d+) \| f0_mHz (\d+) \| Q 3$') {
+@@ -666,7 +666,7 @@
+         }
+         $bandState=$lowState=0.0
+     }
+-    $v355=$summary[0] -like 'Bala-V3.5[56789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++    $v355=$summary[0] -like 'Bala-V3.5[56789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+     if ($v355) {
+         $infoKv=@($summary | Where-Object { $_ -like 'Kv10 *' })
+         $kvPattern=if ($v357) {
+@@ -1686,7 +1686,7 @@
+             # V3.54: Die Balance waehrend des Gegenimpulses kann
+             # keine Kompensation der erst spaeter gestarteten FF sein.
+             $bal=[double]::Parse($data[-1].WegBalance_mm,$de)
+-            if ($data[0].Firmware -in 'V3.54','V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++            if ($data[0].Firmware -in 'V3.54','V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+                 $gate=$data | Where-Object { $_.FF_Phase -eq 'Einleitung' } | Select-Object -Last 1
+                 if ($gate) { $bal-=[double]::Parse($gate.WegBalance_mm,$de) }
+             }
+@@ -1804,7 +1804,7 @@
+     if (!$stats) { 'Bandsperre: Standfenster zu kurz'; return }
+     $rows=$stats.Rows
+     $values=($stats.RMS | ForEach-Object { $_.ToString('F3',$de) }) -join ' / '
+-    $center=if ($data[0].Firmware -in 'V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') { [double]::Parse($data[0].Sperre_Hz,$de) } else { 2.35 }
++    $center=if ($data[0].Firmware -in 'V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') { [double]::Parse($data[0].Sperre_Hz,$de) } else { 2.35 }
+     "Bandsperre $($center.ToString('0.00#',$de)) Hz Q 3 | Mischung $($data[0].Sperre_pct) % | Stand ab 500 ms"
+     "Gyro RMS [Grad/s] korrigiert / Tiefpass / Sperre / wirksam $values"
+     if ($null -ne $stats.Reduction) { "RMS-Abnahme gegen Tiefpass $($stats.Reduction.ToString('F1',$de)) %" }
+@@ -1865,7 +1865,7 @@
+ }
+ 
+ function Measure-BaliProfile($data,$de) {
+-    if ($data[0].Firmware -in 'V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++    if ($data[0].Firmware -in 'V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+         foreach ($g in ($data | Where-Object { $_.Radkreis -eq '1' } | Group-Object FF_Phase)) {
+             $sumGate=$sumAxis=$sumTilt=$off=0.0
+             $sq=$sumRef=$sumWheel=$sumPD=$sat=0.0
+@@ -1875,7 +1875,7 @@
+                 $sumWheel+=[double]::Parse($r.VRadIst_mm_s,$de)
+                 $sumPD+=[double]::Parse($r.VPD_mm_s,$de)
+                 $sat+=[int]$r.PD_begrenzt
+-                if ($r.Firmware -in 'V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++                if ($r.Firmware -in 'V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+                     $gatePct=[double]::Parse($r.Fahranteil_pct,$de)
+                     if ($gatePct -eq 0) { $off++ }
+                     $sumGate+=$gatePct
+@@ -1884,13 +1884,13 @@
+                 }
+             }
+             $n=$g.Count
+-            if ($data[0].Firmware -in 'V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++            if ($data[0].Firmware -in 'V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+                 "$($g.Name) Fahranteil $(($sumGate/$n).ToString('F1',$de)) % | gesperrt $off/$n | Kipp/Achse Gyro $(($sumTilt/$n).ToString('F2',$de)) / $(($sumAxis/$n).ToString('F2',$de)) mm/s"
+             }
+             "$($g.Name) Radkreis | Mittel Soll/Ist/PD $(($sumRef/$n).ToString('F2',$de)) / $(($sumWheel/$n).ToString('F2',$de)) / $(($sumPD/$n).ToString('F2',$de)) mm/s | Fehler RMS $([Math]::Sqrt($sq/$n).ToString('F2',$de)) mm/s | PD begrenzt $sat/$n"
+         }
+     }
+-    if ($data[0].Firmware -in 'V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++    if ($data[0].Firmware -in 'V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+         foreach ($group in ($data | Where-Object { $_.Verzug_ms } | Group-Object FF_Phase)) {
+             $ss=$weightSum=$lagSum=0.0
+             foreach ($r in $group.Group) {
+@@ -1902,8 +1902,8 @@
+             "$($group.Name) | Achse 7 ms RMS $([Math]::Sqrt($ss/$n).ToString('F2',$de)) mm/s | Anteil kurz $(($weightSum/$n).ToString('F1',$de)) % | mittleres Messalter $(($lagSum/$n).ToString('F1',$de)) ms"
+         }
+     }
+-    if ($data[0].Firmware -in 'V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') { Measure-BaliNotch $data $de }
+-    if ($data[0].Firmware -in 'V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') { Measure-BaliCoupling $data $de }
++    if ($data[0].Firmware -in 'V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') { Measure-BaliNotch $data $de }
++    if ($data[0].Firmware -in 'V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') { Measure-BaliCoupling $data $de }
+     Measure-BaliEndWindow $data $de
+     $fit=Get-BaliAmplitudeGrowth $data $de
+     if ($fit) {
+@@ -1956,7 +1956,7 @@
+         if ($data[0].FF_Phase) {
+             $comp=if ($null -ne $rev.Kompensation) { $rev.Kompensation.ToString('F1',$de)+' %' } else { 'n/a' }
+             $eff=if ($null -ne $rev.Wirkungsgrad) { $rev.Wirkungsgrad.ToString('F1',$de)+' %' } else { 'n/a' }
+-            if ($data[0].Firmware -in 'V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++            if ($data[0].Firmware -in 'V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+                 'Ab V3.59 | Balance/Kompensation = Gesamtabweichung von FF inklusive Radregelung und Starttempo. Kv nur vor Fahrfreigabe.'
+             }
+             "FF $($data[0].FF_Prozent) % | Kompensation $comp | Wegwirkungsgrad Achse $eff"
+@@ -1978,7 +1978,7 @@
+                 }
+                 $detail=''
+                 $deltaTip=0.0
+-                if ($data[0].Firmware -in 'V3.54','V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++                if ($data[0].Firmware -in 'V3.54','V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+                     $end=$window[-1]
+                     $pNow=[double]::Parse($end.WegP_mm,$de)
+                     $dNow=[double]::Parse($end.WegD_mm,$de)
+@@ -1990,23 +1990,23 @@
+                 "$phase [mm] FF $(($ff-$lastFF).ToString('F2',$de)) / Balance $(($bal-$lastBal).ToString('F2',$de)) / Gesamt $(($ff+$bal+$deltaTip-$lastFF-$lastBal).ToString('F2',$de)) / Achse $axDelta$detail"
+                 $lastFF=$ff; $lastBal=$bal
+             }
+-            if ($data[0].Firmware -in 'V3.54','V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++            if ($data[0].Firmware -in 'V3.54','V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+                 $end=$data[-1]
+                 $pair=$data | Where-Object { $_.Istweg_mm } | Select-Object -Last 1
+                 $release=$data | Where-Object { $_.FF_Phase -eq 'Einleitung' } | Select-Object -Last 1
+                 # V3.63: Absolute Ruecklage und Aenderung zur Startlage getrennt
+                 # ausgeben, auch wenn der Impuls keine Fahrfreigabe ausloest.
+-                if ($release -and $end.Firmware -in 'V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++                if ($release -and $end.Firmware -in 'V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+                     $angles=@($data | Where-Object { $_.FF_Phase -eq 'Einleitung' } |
+                         ForEach-Object { [double]::Parse($_.Pitch_Grad,$de) })
+                     $low=($angles | Measure-Object -Minimum).Minimum
+-                    if ($end.Firmware -in 'V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++                    if ($end.Firmware -in 'V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+                         $kick=@($data | Where-Object { $_.FF_Phase -eq 'Einleitung' })
+                         $reduced=@($kick | Where-Object { [int]$_.D_pct -lt 100 })
+                         $catch=$kick | Where-Object { $_.KippPhase -eq 'Abfangen' } | Select-Object -First 1
+                         $peakRad=($kick | Where-Object { $_.RadAbImpuls_mm } | ForEach-Object { [double]::Parse($_.RadAbImpuls_mm,$de) } | Measure-Object -Maximum).Maximum
+                         "Kippziel $($end.ImpulsZiel_mGrad) mGrad | Minimum $($low.ToString('F3',$de)) Grad | D reduziert $($reduced.Count) Takte | Rad max $peakRad mm | D-Weg $($release.WegD_mm) mm"
+-                        if ($end.Firmware -in 'V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++                        if ($end.Firmware -in 'V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+                             $flat=@($kick | Where-Object { $_.VKipp_mm_s -and [Math]::Abs([double]::Parse($_.VKipp_mm_s,$de)-[double]::Parse($end.ImpulsSpitze_mm_s,$de)) -lt 0.005 })
+                             $flatMs=($flat | Measure-Object -Property Regler_dt_ms -Sum).Sum
+                             "Kippplateau erreicht in $($flat.Count) Takten (ca. $([int]$flatMs) ms)"
+@@ -2035,7 +2035,7 @@
+                           elseif ($end.Firmware -eq 'V3.61') { 0.799 } else { 0.199 }
+                     foreach ($sample in ($pulse | Select-Object -Last 2)) {
+                         $angle=[double]::Parse($sample.Pitch_Grad,$de)
+-                        $badTip=if ($end.Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') { $angle -gt -6 } elseif ($end.Firmware -in 'V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') { $angle -gt [int]$end.ImpulsZiel_mGrad/1000.0 -or $sample.KippPhase -ne 'Abfangen' }
++                        $badTip=if ($end.Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') { $angle -gt -6 } elseif ($end.Firmware -in 'V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') { $angle -gt [int]$end.ImpulsZiel_mGrad/1000.0 -or $sample.KippPhase -ne 'Abfangen' }
+                                 else { $angle -gt -0.300 -or $angle-$initial -gt -$drop }
+                         if ($badTip -or [double]::Parse($sample.GyroZ_D_Grad_s,$de) -gt -0.50) {
+                             'WARNUNG Kippfreigabe in den letzten zwei MPU-Proben nicht nachvollziehbar'
+@@ -2044,7 +2044,7 @@
+                     }
+                 }
+                 "Letzter Regeltakt $($end.ms) ms | Pitch $($end.Pitch_Grad) Grad | letztes Radpaar $($pair.ms) ms | Soll/Ist $($pair.Sollweg_mm)/$($pair.Istweg_mm) mm"
+-                if ($end.Firmware -in 'V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') { "Weganteil Kv ab Kippstart $($end.WegKv_mm) mm" }
++                if ($end.Firmware -in 'V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') { "Weganteil Kv ab Kippstart $($end.WegKv_mm) mm" }
+                 "Kippimpuls $($end.WegKipp_mm) mm | Balance [mm] P $($end.WegP_mm) / D $($end.WegD_mm) / Rest $($end.WegRest_mm)"
+             }
+             "Weganteile [mm] FF $($data[-1].WegFF_mm) / Balance $($data[-1].WegBalance_mm) / Gesamt $($data[-1].WegGesamt_mm)"
+@@ -2104,7 +2104,7 @@
+ 
+ function Get-BaliDuration($first) {
+     if ($first.Dauer_ms) { return [int]$first.Dauer_ms }
+-    if ($first.Firmware -in 'V3.51','V3.52','V3.53','V3.54','V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96' -and $first.Profil -eq 'Stand') { return 15000 }
++    if ($first.Firmware -in 'V3.51','V3.52','V3.53','V3.54','V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97' -and $first.Profil -eq 'Stand') { return 15000 }
+     return 10000
+ }
+ 
+@@ -2116,7 +2116,7 @@
+     if ($long) { Measure-BaliProfile $rows $de }
+     if ($first.PSObject.Properties['Strom_erwartet']) {
+         # Auch Offline-Auswertung und B1-Wiederholung nutzen dieselben Ereignisse.
+-        $holdPeak=if ($first.Firmware -in 'V3.50','V3.51','V3.52','V3.53','V3.54','V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') { 200 } else { 400 }
++        $holdPeak=if ($first.Firmware -in 'V3.50','V3.51','V3.52','V3.53','V3.54','V3.55','V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') { 200 } else { 400 }
+         if ($first.Motor_LR -like '*TMC222*') { "TMC222: erwartete Spitzenwerte IRun 800 / IHold $holdPeak mA, 323 ms Nachlauf. Keine Strommessung." }
+         else { 'AMIS30624 ohne TMC-Strommodell.' }
+         $turns=Get-BaliTurns $rows
+@@ -2207,7 +2207,7 @@
+     $sdB=[Math]::Sqrt([Math]::Max(0.0,$sqB/$nB-[Math]::Pow($sumB/$nB,2)))
+     $pct=100*$vB/$nB
+     if ($long) {
+-        if ($first.Profil -eq 'Stand' -and $first.Firmware -in 'V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++        if ($first.Profil -eq 'Stand' -and $first.Firmware -in 'V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+             $final=Get-BaliStandEnd $rows
+             $status=if ($end -lt (Get-BaliDuration $first) -or $first.Ergebnis -ne 'Standtest beendet') { 'abgebrochen' }
+                 elseif ($final -and $final.OK) { 'Standziel erreicht' } else { 'Standziel verfehlt' }
+@@ -2405,7 +2405,12 @@
+ 
+ function Save-BaliBlock($reader) {
+ try {
+-    do { $line = Read-BaliLine } until ($line -cmatch '^BEGIN BALi (?:[1-9]|1[0-9]|2[0-9]|3[01234])$')
++    do { $line = Read-BaliLine } until ($line -cmatch '^BEGIN BALi (?:[1-9]|1[0-9]|2[0-9]|3[012345])$')
++    if ($line -ceq 'BEGIN BALi 35') {
++        . (Join-Path $PSScriptRoot 'ReifenHyst.ps1')
++        Save-BaliTire
++        return
++    }
+     if ($line -ceq 'BEGIN BALi 34') {
+         . (Join-Path $PSScriptRoot 'Pruefstand.ps1')
+         Save-BaliBench
+@@ -2467,23 +2472,23 @@
+         $summary[1] -notlike 'Ergebnis: *') { throw 'Fehlende Lern-Diagnose.' }
+     # V3.77: Fahrzeug und beide Treiber pruefen, auch bei motorlosem InitTest.
+     # V3.87: Fangwinkel und fruehere Fahrfreigabe getrennt pruefen.
+-    $v387=($summary[0] -like 'Bala-V3.8[789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *')
++    $v387=($summary[0] -like 'Bala-V3.8[789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *')
+     # V3.88: Altprotokolle behalten die 25-mm-Referenz.
+     # Ab V3.95 gilt die gemeinsame Versionskennung auch fuer den Referenzregler.
+-    $v395=$summary[0] -like 'Bala-V3.9[56] *'
++    $v395=$summary[0] -like 'Bala-V3.9[567] *'
+     $mode88=0; $distance88=25; $ramp88=500; $hold88=500
+-    $drive88=($summary[0] -like 'Bala-V3.8[89] *' -or $summary[0] -like 'Bala-V3.9[0123456] *') -and ($summary -like 'Profil Fahrt *')
++    $drive88=($summary[0] -like 'Bala-V3.8[89] *' -or $summary[0] -like 'Bala-V3.9[01234567] *') -and ($summary -like 'Profil Fahrt *')
+     if ($drive88) {
+         $cfg=if ($v395) { ,@($summary -like 'Fahrprofil Modus *') } else { ,@($summary -like 'V388 Modus *') }
+         if ($cfg.Count -ne 1 -or $cfg[0] -cnotmatch '^(?:V388|Fahrprofil) Modus ([0123]) Weg (5|10|25) Rampe (\d+) Plateau (\d+)$') { throw 'V3.88 Fahrprofil fehlt.' }
+         $mode88=[int]$Matches[1]; $distance88=[int]$Matches[2]; $ramp88=[int]$Matches[3]; $hold88=[int]$Matches[4]
+         # V3.89: Die Flaeche des Trapezes bleibt trotz laengerer Fahrt 25 mm.
+-        $long25=if ($v395 -and $mode88 -eq 0) { '25/500/500' } elseif ($mode88 -eq 3 -and $summary[0] -like 'Bala-V3.9[23456] *') { '25/160/3000' } elseif ($summary[0] -like 'Bala-V3.89 *' -or $summary[0] -like 'Bala-V3.9[0123456] *') { '25/225/2000' } else { '25/500/500' }
++        $long25=if ($v395 -and $mode88 -eq 0) { '25/500/500' } elseif ($mode88 -eq 3 -and $summary[0] -like 'Bala-V3.9[234567] *') { '25/160/3000' } elseif ($summary[0] -like 'Bala-V3.89 *' -or $summary[0] -like 'Bala-V3.9[01234567] *') { '25/225/2000' } else { '25/500/500' }
+         if ("$distance88/$ramp88/$hold88" -notin '5/250/150','10/400/100',$long25 -or
+             (!$v395 -and !$mode88) -or ($mode88 -ne 3 -and $distance88 -ne 25)) { throw 'V3.88 Rampen unplausibel.' }
+     }
+     # V3.90: Nachweis im gesamten Test, keine Freigabe durch Zeitablauf.
+-    $continuousProof=$mode88 -eq 3 -and $summary[0] -like 'Bala-V3.9[0123456] *'
++    $continuousProof=$mode88 -eq 3 -and $summary[0] -like 'Bala-V3.9[01234567] *'
+     # V3.92: 9 frische Proben fuer den langsameren 25-mm-Versuch.
+     $long92=$hold88 -eq 3000
+     $proofCount=if ($long92) { 9 } else { 7 }
+@@ -2496,14 +2501,14 @@
+         if ($config.Count -ne 1 -or $config[0] -notmatch '^DMA USART2 \| Freigabe -6000 mGrad \| Anlauf Kd (100|75|50)$') { throw 'V3.87 Konfiguration fehlt.' }
+         $kdStart=[int]$Matches[1]
+     }
+-    $v386=($summary[0] -like 'Bala-V3.8[6789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *')
++    $v386=($summary[0] -like 'Bala-V3.8[6789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *')
+     if ($v386) {
+         foreach ($stopLine in @($summary | Where-Object { $_ -like 'Zentrierstop *' })) {
+             foreach ($msg in (Format-BaliStop $stopLine)) { $summary.Add($msg) }
+         }
+     }
+-    $v383=($summary[0] -like 'Bala-V3.8[3456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *')
+-    $v380=($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *')
++    $v383=($summary[0] -like 'Bala-V3.8[3456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *')
++    $v380=($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *')
+     $v379=$v380 -or $summary[0] -like 'Bala-V3.79 *'
+     $v378=$v379 -or $summary[0] -like 'Bala-V3.78 *'
+     $v377=$v378 -or $summary[0] -like 'Bala-V3.77 *'
+@@ -2519,7 +2524,7 @@
+         foreach ($side in 'L','R') {
+             $driver=@($summary | Where-Object { $_ -like "Treiber $side *" })
+             if ($driver.Count -ne 1 -or $driver[0] -cnotmatch "^Treiber $side $vehicle \| IRun (\d+) \| IHold (\d+) \| Vmax (\d+) \| Vmin (\d+) \| Acc (\d+) \| Step (\d+) \| PWM (\d+)$") { throw "Treiberdaten $side fehlen." }
+-            $vmax=if ($vehicle -eq 'TMC222' -or ($summary[0] -like 'Bala-V3.8[23456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *')) { 0 } else { 5 }
++            $vmax=if ($vehicle -eq 'TMC222' -or ($summary[0] -like 'Bala-V3.8[23456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *')) { 0 } else { 5 }
+             if ($Matches[1] -ne '15' -or $Matches[2] -ne '7' -or [int]$Matches[3] -ne $vmax -or $Matches[4] -ne '1' -or
+                 $Matches[5] -ne '4' -or $Matches[6] -ne '3' -or [int]$Matches[7] -ne [int]($vehicle -eq 'AMIS30624')) { throw "Treiber $side weicht vom Profil ab." }
+         }
+@@ -2672,16 +2677,16 @@
+         # V3.43: Format 29 nennt den Profilstart auf der MPU-Zeitachse.
+         $testLabel='Standtest:'
+         # V3.53: Altes Drahtformat nur bei alten Versionen auswerten.
+-        $v353=$summary[0] -like 'Bala-V3.5[3456789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
+-        $profile=''; $profileMs=0; $v348=$false; $v351=$summary[0] -like 'Bala-V3.5[123456789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++        $v353=$summary[0] -like 'Bala-V3.5[3456789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
++        $profile=''; $profileMs=0; $v348=$false; $v351=$summary[0] -like 'Bala-V3.5[123456789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+         $v350=$v351 -or $summary[0] -like 'Bala-V3.50 *'
+         if ($longTest) {
+             $testLabel='Lerntest:'
+             $meta=@($summary | Where-Object { $_ -like 'Profil *' })
+-            $v357=$summary[0] -like 'Bala-V3.5[789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++            $v357=$summary[0] -like 'Bala-V3.5[789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+             $filterMs=if ($v357) { 0 } else { 150 }
+             $extended25=$summary -ccontains "Rueck25 | Kx100 100 | Kv1000 50 | PitchMax_mdeg 500 | Filter_ms $filterMs"
+-            if ($extended25 -and $summary[0] -notlike 'Bala-V3.5[23456789] *' -and $summary[0] -notlike 'Bala-V3.6[0123456789] *' -and ($summary[0] -notlike 'Bala-V3.7[0123456789] *' -and ($summary[0] -notlike 'Bala-V3.8[0123456789] *' -and $summary[0] -notlike 'Bala-V3.9[0123456] *'))) { throw 'Rueck25 erfordert V3.52 bis V3.87.' }
++            if ($extended25 -and $summary[0] -notlike 'Bala-V3.5[23456789] *' -and $summary[0] -notlike 'Bala-V3.6[0123456789] *' -and ($summary[0] -notlike 'Bala-V3.7[0123456789] *' -and ($summary[0] -notlike 'Bala-V3.8[0123456789] *' -and $summary[0] -notlike 'Bala-V3.9[01234567] *'))) { throw 'Rueck25 erfordert V3.52 bis V3.87.' }
+             # V3.44 aendert nur den TMC222-Vmax-Index. Profil und PD-Raster
+             # bleiben wie in V3.43 fuer beide Fahrprofile im Format 29.
+             if (!$v350 -and $summary[0] -notlike 'Bala-V3.4[3456789] *') {
+@@ -2696,11 +2701,11 @@
+             $startMax=if ($v387) {6900} else {5800}
+             $latestStart=if ($v350) { 5800 } elseif ($v348) { 5500 } else { 4000 }
+             $profile=$Matches[1]; $duration=[int]$Matches[2]
+-            if ($profile -eq 'Mechanik' -and $summary[0] -like 'Bala-V3.9[456] *') { $startMax=8900 }
++            if ($profile -eq 'Mechanik' -and $summary[0] -like 'Bala-V3.9[4567] *') { $startMax=8900 }
+             $quietMs=[int]$Matches[3]; $profileMs=[int]$Matches[4]
+             # V3.70: Plateauzeiten aus dem Kopf auch fuer die Einzelwerte verwenden.
+             $mechanicsMs=0; $holds=@(100,300,400,100)
+-            $mech75=($summary[0] -like 'Bala-V3.7[56789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *')) -and $profile -eq 'Mechanik'
++            $mech75=($summary[0] -like 'Bala-V3.7[56789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *')) -and $profile -eq 'Mechanik'
+             $rampsM=@(400,200,100,200); $peakSpeedM=16
+             if ($mech75) { $rampsM=@(250,180,120,180); $peakSpeedM=26 }
+             # V3.79: Kurze AMIS-Impulse nur fuer dieses Fahrzeug. Die
+@@ -2712,12 +2717,12 @@
+                 $timing=@($summary | Where-Object { $_ -like 'Mechanik ab *' })
+                 if ($timing.Count -ne 1 -or $timing[0] -notmatch ' M1 (\d+) M2 (1100|2500) ms ') { throw 'M2-Zeit fehlt.' }
+                 $slotMs=[int]$Matches[1]; $tailMs=[int]$Matches[2]
+-                if ($summary[0] -like 'Bala-V3.9[3456] *') {
++                if ($summary[0] -like 'Bala-V3.9[34567] *') {
+                     if ($slotMs -lt 3000 -or $slotMs -gt $(if ($startMax -eq 8900) {9200} else {8600}) -or $tailMs -ne 2500) { throw 'M2-Zeit Mechanik unplausibel.' }
+                 } elseif ($slotMs -lt 1200 -or $slotMs -gt 6821 -or $tailMs -ne 1100) { throw 'M2-Zeit unplausibel.' }
+                 $slotLabel="M1 $slotMs M2 $tailMs"
+             }
+-            $shortPulse=$v379 -and ($vehicle -eq 'AMIS30624' -or ($summary[0] -like 'Bala-V3.8[23456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *')) -and $profile -eq 'Mechanik'
++            $shortPulse=$v379 -and ($vehicle -eq 'AMIS30624' -or ($summary[0] -like 'Bala-V3.8[23456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *')) -and $profile -eq 'Mechanik'
+             if ($shortPulse) { $peakSpeedM=12 }
+             if ($profile -in 'Mechanik','Kippgrenze') {
+                 $metaM=@($summary | Where-Object { $_ -like "$profile ab *" })
+@@ -2725,7 +2730,7 @@
+                          elseif ($v377) { '^Mechanik ab (\d+) ms \| Paar ([ABCDE]) \| '+$slotLabel+' ms \| '+$peakSpeedM+' mm/s \| Rampe (\d+) ms \| Plateau (\d+) ms$' }
+                          elseif ($mech75) { '^Mechanik ab (\d+) ms \| 8 x 1150 ms \| 26 mm/s \| Rampen 250/180/120/180 ms \| Plateau (\d+)/(\d+)/(\d+)/(\d+) ms$' }
+                          else { '^Mechanik ab (\d+) ms \| 8 x 1150 ms \| 16 mm/s \| Rampen 400/200/100/200 ms \| Plateau (\d+)/(\d+)/(\d+)/(\d+) ms$' }
+-                if ((($summary[0] -notlike 'Bala-V3.7[0123456789] *' -and ($summary[0] -notlike 'Bala-V3.8[0123456789] *' -and $summary[0] -notlike 'Bala-V3.9[0123456] *')) -and ($profile -ne 'Mechanik' -or $summary[0] -notlike 'Bala-V3.69 *')) -or
++                if ((($summary[0] -notlike 'Bala-V3.7[0123456789] *' -and ($summary[0] -notlike 'Bala-V3.8[0123456789] *' -and $summary[0] -notlike 'Bala-V3.9[01234567] *')) -and ($profile -ne 'Mechanik' -or $summary[0] -notlike 'Bala-V3.69 *')) -or
+                     $metaM.Count -ne 1 -or $metaM[0] -cnotmatch $pattern) { throw 'Mechanikprofil fehlt oder ist ungueltig.' }
+                 $mechanicsMs=[int]$Matches[1]
+                 if ($v377 -and $profile -eq 'Mechanik') {
+@@ -2741,7 +2746,7 @@
+                     }
+                     $spec=if ($shortPulse) { @{A='100/0';B='100/60';C='160/0'} } else { @{A='180/280';B='180/540';C='360/360'} }
+                     if ($v387) { $spec.D='160/80'; $spec.E='160/160' }
+-                    if ($summary[0] -like 'Bala-V3.9[3456] *') { $spec=@{A='700/0';B='700/420';C='1120/0'} }
++                    if ($summary[0] -like 'Bala-V3.9[34567] *') { $spec=@{A='700/0';B='700/420';C='1120/0'} }
+                     if ("$($rampsM[0])/$($holds[0])" -ne $spec[$pairName]) { throw 'Rampenpaar ungueltig.' }
+                 } elseif ($profile -eq 'Mechanik') {
+                     $holds=@([int]$Matches[2],[int]$Matches[3],[int]$Matches[4],[int]$Matches[5])
+@@ -2752,15 +2757,15 @@
+                 if ($mechanicsMs -and ($mechanicsMs -lt 3000 -or $mechanicsMs -gt $startMax -or !$quietMs -or $mechanicsMs -lt $quietMs)) { throw 'Mechanikstart unplausibel.' }
+             }
+             # V3.54: Impuls und Rueckfahrt haben getrennte Zeitnullpunkte.
+-            $v354=$summary[0] -like 'Bala-V3.5[456789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++            $v354=$summary[0] -like 'Bala-V3.5[456789] *' -or $summary[0] -like 'Bala-V3.6[0123456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+             $tipMs=0
+             if ($v354) {
+                 $metaTip=@($summary | Where-Object { $_ -like 'Kippstart *' })
+                 # V3.62: Impuls aus dem Mitschnitt rekonstruieren, auch wenn
+                 # die Defines seit dem Versuch erneut geaendert wurden.
+                 $tipTimeout=500
+-                if ($summary[0] -like 'Bala-V3.6[23456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))) {
+-                    $newTip=$summary[0] -like 'Bala-V3.6[456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++                if ($summary[0] -like 'Bala-V3.6[23456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))) {
++                    $newTip=$summary[0] -like 'Bala-V3.6[456789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+                     if ($newTip) {
+                         $tipInfo=@($summary | Where-Object { $_ -like 'Kipp-D *' })
+                         if ($tipInfo.Count -ne 1 -or $tipInfo[0] -cnotmatch '^Kipp-D (\d+) Prozent \| Abfangen 100 Prozent \| (?:Abschaltung|Grundgrenze) \+/- (\d+) mGrad$') { throw 'Kipp-D fehlt.' }
+@@ -2769,7 +2774,7 @@
+                     }
+                     # V3.67: Erst nach Kippstart gilt die asymmetrische Abschaltung.
+                     $rearStop=if ($newTip) { $stopAngle } else { 0 }
+-                    if ($summary[0] -like 'Bala-V3.6[789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))) {
++                    if ($summary[0] -like 'Bala-V3.6[789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))) {
+                         $rearStop=12000
+                         if ($profile -eq 'Fahrt') {
+                             $limits=@($summary | Where-Object { $_ -like 'Fahrt mGrad *' })
+@@ -2788,14 +2793,14 @@
+                     } elseif ($tipDelta -lt 0 -or $imp[0] -notlike '* Delta *') { throw 'Relativer Kippwinkel fehlt.' }
+                     # V3.66: Trapez mit symmetrischen Rampen. Bisherige Dreiecke haben kein Plateau.
+                     $tipHold=0
+-                    if ($summary[0] -like 'Bala-V3.6[6789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))) {
++                    if ($summary[0] -like 'Bala-V3.6[6789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))) {
+                         $plateau=@($summary | Where-Object { $_ -like 'Kippplateau *' })
+                         if ($plateau.Count -ne 1 -or $plateau[0] -cnotmatch '^Kippplateau (\d+) ms$') { throw 'Kippplateau fehlt.' }
+                         $tipHold=[int]$Matches[1]
+                     }
+                     $tipRamp=[int](($tipDuration-$tipHold)/2)
+                     $translationMs=0
+-                    $is368=$summary[0] -like 'Bala-V3.6[89] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++                    $is368=$summary[0] -like 'Bala-V3.6[89] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+                     if ($is368) {
+                         $unlock=@($summary | Where-Object { $_ -like 'Translation ab *' })
+                         if ($unlock.Count -ne 1 -or $unlock[0] -cnotmatch '^Translation ab (\d+) ms \| Timeout (850|0) ms \| Aufrichten 18000 mGrad/s$') { throw 'Translationsparameter fehlen.' }
+@@ -2825,7 +2830,7 @@
+                 # Offset mit der Referenz beim Start vergleichen.
+                 $biasInfo=@($summary | Where-Object { $_ -like 'Gyro *Referenz *' })
+                 # V3.65: Handbewegungen sind Messdaten, keine Ablehnungsgruende.
+-                $handStart=$summary[0] -like 'Bala-V3.6[56789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++                $handStart=$summary[0] -like 'Bala-V3.6[56789] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+                 $biasPattern=if ($handStart) { '^Gyro \[mdeg/s\] Referenz (-?\d+) \| vorhanden ([01]) \| MPU kalibriert ([01])$' }
+                              else { '^Gyro \[mdeg/s\] Referenz (-?\d+) \| vorhanden ([01]) \| verworfen (\d+) \| letzter Bias/Sigma (-?\d+)/(\d+)$' }
+                 if ($biasInfo.Count -ne 1 -or $biasInfo[0] -cnotmatch $biasPattern) { throw 'Gyroreferenz fehlt.' }
+@@ -2883,7 +2888,7 @@
+                 $v347=$summary[0] -like 'Bala-V3.47 *'
+                 $maxKd=if ($v347 -or $v348) { 2400 } else { 1800 }
+                 # V3.72: Nur neue Firmware erlaubt Null und das feinere Raster.
+-                $v372=($summary[0] -like 'Bala-V3.7[23456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))
++                $v372=($summary[0] -like 'Bala-V3.7[23456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))
+                 $minKp=if ($v372) { 0 } elseif ($v348) { 50 }
+                        elseif ($v347) { 100 }
+                        elseif ($summary[0] -like 'Bala-V3.46 *') { 1000 }
+@@ -3506,7 +3511,7 @@
+         $summary.Add("V388 SYNC Fenster $($windows88.Count) | davon mit Doppelbeleg $($confirmed88.Count) | Modus $mode88")
+     }
+     foreach ($line in (Measure-BaliCentering $rows)) { $summary.Add($line) }
+-    if ($summary[0] -like 'Bala-V3.6[89] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))) {
++    if ($summary[0] -like 'Bala-V3.6[89] *' -or ($summary[0] -like 'Bala-V3.7[0123456789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))) {
+         foreach ($line in (Measure-BaliBias68 $rows $culture ([int]$refBias+$deltaBias))) { $summary.Add($line) }
+         if ($tipMs) {
+             $kickRows=@($rows | Where-Object { [int]$_.ms -ge $tipMs })
+@@ -3535,7 +3540,7 @@
+             }
+             # V3.76: Belastete Hoehe aus der Firmware, Rollradius separat aus TOF.
+             $axleHeightMm=0
+-            if (($summary[0] -like 'Bala-V3.7[6789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[0123456] *'))) {
++            if (($summary[0] -like 'Bala-V3.7[6789] *' -or ($summary[0] -like 'Bala-V3.8[0123456789] *' -or $summary[0] -like 'Bala-V3.9[01234567] *'))) {
+                 $tire=$summary | Where-Object { $_ -like 'Reifen | *' } | Select-Object -First 1
+                 if (!$tire -or $tire -notmatch '^Reifen \| Eindruck um (\d+) \| Kontakt um (\d+) \| Achshoehe um ([1-9]\d*)$') { throw 'Reifengeometrie fehlt.' }
+                 $axleHeightMm=[int]$Matches[3]/1000.0
+@@ -3724,7 +3729,7 @@
+         $kind+=" $version $($first.Motor_LR)"
+         if ($first.PSObject.Properties['Paar']) {
+             if ($first.Paar) { $kind="Mechanik $($first.Paar) $version $($first.Fahrzeug)" }
+-            if ($first.Paar -and $first.Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') { $kind+=" Anlauf $($first.AnlaufKd_pct)%" }
++            if ($first.Paar -and $first.Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') { $kind+=" Anlauf $($first.AnlaufKd_pct)%" }
+             $kind+=" MPU $($first.Montage_cGrad) cGrad"
+         }
+     }
+@@ -3744,20 +3749,20 @@
+         Lambda_1_s=$null; Verdopplung_s=$null; Halbwert_s=$null
+         DP_Ende=$null; PitchSS_Grad=$null
+     }
+-    if ($first.Firmware -in 'V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++    if ($first.Firmware -in 'V3.56','V3.57','V3.58','V3.59','V3.60','V3.61','V3.62','V3.63','V3.64','V3.65','V3.66','V3.67','V3.68','V3.69','V3.70','V3.71','V3.72','V3.73','V3.74','V3.75','V3.76','V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+         # V3.77: Nur vollstaendige Richtungen vergleichen. Das Zeitfenster
+         # fuer die Strecken entspricht der Auswertung in Mechanik.ps1.
+-        if ($first.Firmware -in 'V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96' -and $first.Paar) {
++        if ($first.Firmware -in 'V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97' -and $first.Paar) {
+             $stats.FF_Prozent='100'
+             foreach ($slot in 1,2) {
+                 $part=@($data | Where-Object { $_.Fahrphase -eq "M$slot" })
+                 if (!$part.Count) { continue }
+                 $period=if ($first.Firmware -eq 'V3.86') {4800} elseif ($first.Firmware -in 'V3.83','V3.84','V3.85') {2800} else {1400}
+-                if ($first.Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') { $period=[int]$first.M1Dauer_ms }
+-                $tail=if ($first.Firmware -in 'V3.93','V3.94','V3.95','V3.96') {2500} elseif ($first.Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {1100} elseif ($first.Firmware -eq 'V3.86') {1400} else {$period}
++                if ($first.Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') { $period=[int]$first.M1Dauer_ms }
++                $tail=if ($first.Firmware -in 'V3.93','V3.94','V3.95','V3.96','V3.97') {2500} elseif ($first.Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {1100} elseif ($first.Firmware -eq 'V3.86') {1400} else {$period}
+                 $t0=$duration-$period-$tail+$period*($slot-1)
+-                if ($first.Firmware -in 'V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') { $period=700 }
+-                if ($first.Firmware -in 'V3.93','V3.94','V3.95','V3.96') { $period=2500 }
++                if ($first.Firmware -in 'V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') { $period=700 }
++                if ($first.Firmware -in 'V3.93','V3.94','V3.95','V3.96','V3.97') { $period=2500 }
+                 if ([int]$part[-1].ms -lt $t0+$period-20) { continue }
+                 $ff=$pd=0.0
+                 foreach ($r in $part) {
+@@ -3814,7 +3819,7 @@
+         }
+     }
+     if ($done -and $long) {
+-        if ($first.Profil -eq 'Stand' -and $first.Firmware -in 'V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++        if ($first.Profil -eq 'Stand' -and $first.Firmware -in 'V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+             $final=Get-BaliStandEnd $data
+             if ($final) { $stats.Sigma3s_Grad=$final.Sigma; $stats.Drift3s_Grad_s=$final.Slope; $stats.StandOK=[int]$final.OK }
+         }
+@@ -3941,20 +3946,20 @@
+     # V3.36: Auch eine bereits gespeicherte Standtest-CSV auswerten.
+     if ($InputFile -like '*.csv' -and (Get-Content -LiteralPath $InputFile -TotalCount 1) -like 'ms;Regler_dt_ms;*') {
+         $data=@(Import-Csv -LiteralPath $InputFile -Delimiter ';')
+-        if ($data.Count -and $data[0].Firmware -in 'V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96' -and $data[0].Paar) {
++        if ($data.Count -and $data[0].Firmware -in 'V3.77','V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97' -and $data[0].Paar) {
+             . (Join-Path $PSScriptRoot 'Mechanik.ps1')
+             $pair=$data[0].Paar
+             $ramp=if ($pair -eq 'C') { 360 } else { 180 }
+             $hold=@{A=280;B=540;C=360}[$pair]
+             $peak=26
+-            if ($data[0].Firmware -in 'V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96' -or ($data[0].Firmware -in 'V3.79','V3.80','V3.81' -and $data[0].Fahrzeug -eq 'AMIS30624')) {
++            if ($data[0].Firmware -in 'V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97' -or ($data[0].Firmware -in 'V3.79','V3.80','V3.81' -and $data[0].Fahrzeug -eq 'AMIS30624')) {
+                 $peak=12
+                 $ramp=if ($pair -in 'C','D','E') { 160 } else { 100 }
+                 $hold=@{A=0;B=60;C=0;D=80;E=160}[$pair]
+-                if ($data[0].Firmware -in 'V3.93','V3.94','V3.95','V3.96') { $ramp*=7; $hold*=7 }
++                if ($data[0].Firmware -in 'V3.93','V3.94','V3.95','V3.96','V3.97') { $ramp*=7; $hold*=7 }
+             }
+             $start=if ($data | Where-Object { $_.Fahrphase -eq 'M1' } | Select-Object -First 1) { [int]$data[0].Dauer_ms-2800 } else { 0 }
+-            if ($data[0].Firmware -in 'V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') { $start=[int]$data[0].MechanikStart_ms }
++            if ($data[0].Firmware -in 'V3.78','V3.79','V3.80','V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') { $start=[int]$data[0].MechanikStart_ms }
+             $trace=@(Get-BaliMechanicsTrace $data $start)
+             $analysis=(@(Measure-BaliTrace $trace)+@(Measure-BaliMechanics $data $start $WheelInertia @($hold) @($ramp) $peak 53 $pair)) -join [Environment]::NewLine
+         } else { $analysis=(Measure-BaliPitch $data) -join [Environment]::NewLine }
+--- a/BALi/Mechanik.ps1
++++ b/BALi/Mechanik.ps1
+@@ -12,7 +12,7 @@
+     })
+     $tests=@(); $num=$den=$yy=0.0; $valid=0
+     # V3.77: Nur das ausgewaehlte Paar. Aeltere Sammelversuche beibehalten.
+-    $period=if ($rows[0].Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {[int]$rows[0].M1Dauer_ms} elseif ($rows[0].Firmware -eq 'V3.86') {4800} elseif ($pairName -and $rows[0].Firmware -in 'V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {2800} elseif ($pairName) { 1400 } else { 1150 }
++    $period=if ($rows[0].Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {[int]$rows[0].M1Dauer_ms} elseif ($rows[0].Firmware -eq 'V3.86') {4800} elseif ($pairName -and $rows[0].Firmware -in 'V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {2800} elseif ($pairName) { 1400 } else { 1150 }
+     $slots=if ($pairName) { 2 } else { 8 }
+     for ($i=0;$i -lt $slots;$i++) {
+         $t0=$i*$period; $ramp=$ramps[[int][Math]::Floor($i/2)]
+@@ -23,7 +23,7 @@
+         $chunk=@($rows | Where-Object { $_.Fahrphase -eq "M$($i+1)" })
+         if (!$chunk.Count) { break }
+         # V3.86: Nur die freie Antwort vor der erneuten Ausrichtung bewerten.
+-        $span=if ($rows[0].Firmware -in 'V3.93','V3.94','V3.95','V3.96') {2500} elseif ($rows[0].Firmware -in 'V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {700} else {$period}
++        $span=if ($rows[0].Firmware -in 'V3.93','V3.94','V3.95','V3.96','V3.97') {2500} elseif ($rows[0].Firmware -in 'V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {700} else {$period}
+         $complete=[int]$chunk[-1].ms-$start-$t0 -ge $span-20
+         if ($pairName) {
+             # Gemeinsame Zeitbasis fuer Profil, begrenzten Pitch-PD-Anteil
+@@ -283,7 +283,7 @@
+ function Measure-BaliPulse($points,$chunk,$t0,$stop,$de,$start) {
+     $id=$chunk[0].Fahrphase
+     $phases=$stop -in 200,260,320,400,480,1400,1820,2240 -and $chunk[0].PSObject.Properties['Rad']
+-    if ($chunk[0].Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++    if ($chunk[0].Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+         Measure-BaliResponse87 $points $chunk $t0 $stop $de $start
+     }
+     if ($phases) { Measure-BaliPulsePhases $chunk ($start+$t0) $stop $de }
+@@ -347,7 +347,7 @@
+     $first=$data[0]
+     $m1=[int]$first.MechanikStart_ms
+     $m2=[int]$first.StartM2_ms
+-    $new=$first.Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96'
++    $new=$first.Firmware -in 'V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97'
+     $count=if ($new) { [int]$first.SerienLaenge } else {9}
+     $quietTime=if ($new) {500} else {300}
+     "$($first.Fahrzeug) Serie $($first.Serie) | $($first.SerieNr)/$count | Paar $($first.Paar) | $($first.Ergebnis)"
+@@ -355,7 +355,7 @@
+     $why=@(if ($mask -band 1) {'Pitch'}; if ($mask -band 2) {'Gyro'}; if ($mask -band 4) {'Tempo'}; if ($mask -band 8) {'Spitze'}; if ($mask -band 16) {'Zentrierung'})
+     if ($why.Count) { 'M2 zeitweise gesperrt durch '+($why -join ', ') }
+     $slot=if ($first.Firmware -eq 'V3.86') {4800} elseif ($first.Firmware -in 'V3.83','V3.84','V3.85') {2800} else {1400}
+-    if ($first.Firmware -in 'V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96') {
++    if ($first.Firmware -in 'V3.81','V3.82','V3.83','V3.84','V3.85','V3.86','V3.87','V3.88','V3.89','V3.90','V3.91','V3.92','V3.93','V3.94','V3.95','V3.96','V3.97') {
+         "MPU max $($first.MaxDt_ms) ms | Takte >7 ms $($first.Spaet7ms)"
+         foreach ($idx in 1,2) {
+             $values=foreach ($name in 'Pitch','Gyro','Rad','Spitze') {
+@@ -365,7 +365,7 @@
+             "M$idx Sperrzeit ms/Unterbrechungen | "+($values -join ' | ')
+         }
+     }
+-    if ($first.Firmware -eq 'V3.96') {
++    if ($first.Firmware -in 'V3.96','V3.97') {
+         "Profil $($first.Versuch) | Anlauf Kd $($first.AnlaufKd_pct) %"
+         $back=@($data | Where-Object { [int]$_.Rueckstellung })
+         foreach ($group in ($back | Group-Object { if ([int]$_.ms -lt $m1 -or !$m1) {'vor M1'} else {'vor M2'} })) {
+@@ -384,7 +384,7 @@
+     Measure-BaliCentering $data
+     if (!$m1) { 'Keine Profilfreigabe'; return }
+     # V3.94: Die engere Zielabweichung bleibt im Bericht sichtbar.
+-    $maxStart=if ($first.Firmware -eq 'V3.96') {800} elseif ($first.Firmware -in 'V3.94','V3.95','V3.96') {600} else {200}
++    $maxStart=if ($first.Firmware -in 'V3.96','V3.97') {800} elseif ($first.Firmware -in 'V3.94','V3.95','V3.96','V3.97') {600} else {200}
+     foreach ($idx in 1,2) {
+         if ($idx -eq 2 -and !$m2) { continue }
+         $p=[int]$first."MaxPitch$($idx)_mGrad"
+@@ -401,10 +401,10 @@
+     })
+     # V3.82: Dieselben Phasen und Messfenster fuer TMC und AMIS.
+     $stop=@{A=200;B=260;C=320;D=400;E=480}[$first.Paar]
+-    if ($first.Firmware -in 'V3.93','V3.94','V3.95','V3.96') { $stop*=7 }
++    if ($first.Firmware -in 'V3.93','V3.94','V3.95','V3.96','V3.97') { $stop*=7 }
+     foreach ($t0 in $m1,$m2) {
+         if (!$t0) { continue }
+-        $chunk=@($data | Where-Object { [int]$_.ms -ge $t0 -and [int]$_.ms -le $t0+$(if ($first.Firmware -in 'V3.93','V3.94','V3.95','V3.96') {2499} elseif ($new) {699} else {420}) })
++        $chunk=@($data | Where-Object { [int]$_.ms -ge $t0 -and [int]$_.ms -le $t0+$(if ($first.Firmware -in 'V3.93','V3.94','V3.95','V3.96','V3.97') {2499} elseif ($new) {699} else {420}) })
+         if ($chunk.Count) {
+             "$($chunk[0].Fahrphase) Startpitch $($chunk[0].Pitch_Grad) Grad"
+             if ([int]$chunk[0].ms -ne $t0 -or [Math]::Abs([double]::Parse($chunk[0].Pitch_Grad,$de)) -gt ($maxStart/1000.0)) {
+@@ -430,12 +430,12 @@
+         $meta=$line
+         $result=Read-BaliLine
+         $zero=Read-BaliLine
+-        $nullTag=if (($meta -like 'Bala-V3.8[789] *' -or $meta -like 'Bala-V3.9[0123456] *')) {'Null500'} else {'Null300'}
++        $nullTag=if (($meta -like 'Bala-V3.8[789] *' -or $meta -like 'Bala-V3.9[01234567] *')) {'Null500'} else {'Null300'}
+         if ($zero -notmatch ('^'+$nullTag+' (-?\d+) (-?\d+) (\d+) (\d+)$')) { throw 'MPU-Takt fehlt.' }
+         $nullLine="Null300 $($Matches[1]) $($Matches[2])"
+         $diag.MaxDt_ms=$Matches[3]; $diag.Spaet7ms=$Matches[4]
+         # V3.83: Auch beim Abbruch vor dem ersten 49-ms-Paar erhalten.
+-        if (($meta -like 'Bala-V3.8[456789] *' -or $meta -like 'Bala-V3.9[0123456] *')) {
++        if (($meta -like 'Bala-V3.8[456789] *' -or $meta -like 'Bala-V3.9[01234567] *')) {
+             # V3.84: USART2 ohne DMA. Nur die beiden Zeitwerte folgen.
+             if ((Read-BaliLine) -notmatch '^Takt (\d+) (\d+)$') { throw 'USART-Taktangaben fehlen.' }
+             $diag.MinDt_ms=$Matches[1]; $diag.Frueh7ms=$Matches[2]
+@@ -444,11 +444,11 @@
+             $diag.MinDt_ms=$Matches[1]; $diag.Frueh7ms=$Matches[2]; $diag.FIFO=$Matches[3]
+             $diag.DMA_Code=$Matches[4]; $diag.NDTR=$Matches[5]
+         }
+-        if (($meta -like 'Bala-V3.8[789] *' -or $meta -like 'Bala-V3.9[0123456] *')) {
++        if (($meta -like 'Bala-V3.8[789] *' -or $meta -like 'Bala-V3.9[01234567] *')) {
+             if ((Read-BaliLine) -notmatch '^DMA (\d+) Serie (1|3|6|9|15) Kd (100|75|50)$') { throw 'DMA/Kd-Diagnose fehlt.' }
+             $diag.DMA_MaxBytes=[int]$Matches[1]; $diag.SerienLaenge=[int]$Matches[2]; $diag.AnlaufKd_pct=[int]$Matches[3]
+         }
+-        if (($meta -like 'Bala-V3.8[6789] *' -or $meta -like 'Bala-V3.9[0123456] *')) {
++        if (($meta -like 'Bala-V3.8[6789] *' -or $meta -like 'Bala-V3.9[01234567] *')) {
+             $diag.Zentrierstop=Read-BaliLine
+             $null=Format-BaliStop $diag.Zentrierstop
+         }
+@@ -469,22 +469,22 @@
+     }
+     $de=[Globalization.CultureInfo]::GetCultureInfo('de-DE')
+     $meta=Read-BaliLine
+-    if ($meta -cnotmatch '^Bala-V3\.(?:8[0123456789]|9[0123456]) (?:AMIS30624|TMC222) (\d+) ([1-9]|1[0-5]) ([ABCDE]) (\d+) (\d+) (\d+) (\d+) (\d+) (-?\d+) (\d+) (\d+) (\d+)$') { throw 'Serienkopf ungueltig.' }
+-    $v396=$meta -like 'Bala-V3.96 *'
+-    $v394=$meta -like 'Bala-V3.9[456] *'
+-    $v393=$meta -like 'Bala-V3.9[3456] *'
+-    $v387=($meta -like 'Bala-V3.8[789] *' -or $meta -like 'Bala-V3.9[0123456] *')
+-    $v386=($meta -like 'Bala-V3.8[6789] *' -or $meta -like 'Bala-V3.9[0123456] *')
+-    $v383=($meta -like 'Bala-V3.8[3456789] *' -or $meta -like 'Bala-V3.9[0123456] *')
++    if ($meta -cnotmatch '^Bala-V3\.(?:8[0123456789]|9[01234567]) (?:AMIS30624|TMC222) (\d+) ([1-9]|1[0-5]) ([ABCDE]) (\d+) (\d+) (\d+) (\d+) (\d+) (-?\d+) (\d+) (\d+) (\d+)$') { throw 'Serienkopf ungueltig.' }
++    $v396=$meta -like 'Bala-V3.9[67] *'
++    $v394=$meta -like 'Bala-V3.9[4567] *'
++    $v393=$meta -like 'Bala-V3.9[34567] *'
++    $v387=($meta -like 'Bala-V3.8[789] *' -or $meta -like 'Bala-V3.9[01234567] *')
++    $v386=($meta -like 'Bala-V3.8[6789] *' -or $meta -like 'Bala-V3.9[01234567] *')
++    $v383=($meta -like 'Bala-V3.8[3456789] *' -or $meta -like 'Bala-V3.9[01234567] *')
+     $slot=if ($v393) {3000} elseif ($v387) {1200} elseif ($v386) {4800} elseif ($v383) {2800} else {1400}
+     $tail=if ($v393) {2500} elseif ($v387) {1100} elseif ($v386) {1400} else {$slot}
+     $latest=if ($v396) {19201} elseif ($v394) {9201} elseif ($v393) {8601} elseif ($v387) {6822} elseif ($v386) {5500} elseif ($v383) {3500} else {4400}
+     $motor=$meta.Split(' ')[1]
+-    if ($motor -eq 'TMC222' -and (!$stream -or ($meta -notlike 'Bala-V3.8[23456789] *' -and $meta -notlike 'Bala-V3.9[0123456] *'))) { throw 'TMC-Serie erfordert V3.82.' }
++    if ($motor -eq 'TMC222' -and (!$stream -or ($meta -notlike 'Bala-V3.8[23456789] *' -and $meta -notlike 'Bala-V3.9[01234567] *'))) { throw 'TMC-Serie erfordert V3.82.' }
+     $id=$Matches[1]; $nr=[int]$Matches[2]; $pair=$Matches[3]; $m1=[int]$Matches[4]; $m2=[int]$Matches[5]
+     $flags=[int]$Matches[6]; $angleStop=$Matches[7]; $total=[int]$Matches[8]
+     $bias=$Matches[9]; $kp=$Matches[10]; $kd=$Matches[11]; $limit=$Matches[12]
+-    if ($meta -like 'Bala-V3.9[56] *' -and [int]$limit -ne 12000) { throw 'Mechanikgrenze unplausibel.' }
++    if ($meta -like 'Bala-V3.9[567] *' -and [int]$limit -ne 12000) { throw 'Mechanikgrenze unplausibel.' }
+     $sequence='ABC'; $length=9
+     if ($v396) {
+         # Ein Einzelpaar nutzt denselben DMA-Datenstrom wie die Automatik.
+@@ -632,7 +632,7 @@
+     $ramp=if ($stop -eq 2240) {1120} elseif ($stop -in 1400,1820) {700} elseif ($stop -ge 320) {160} else {100}
+     $pre=@($points | Where-Object { $_.T -ge $t0-300 -and $_.T -le $t0 -and $null -ne $_.F })
+     # V3.93: Nur das letzte ruhige Zeitfenster vor der Zentrierung auswerten.
+-    $span=if ($chunk[0].Firmware -in 'V3.93','V3.94','V3.95','V3.96') {2500} else {700}
++    $span=if ($chunk[0].Firmware -in 'V3.93','V3.94','V3.95','V3.96','V3.97') {2500} else {700}
+     $post=@($points | Where-Object { $_.T -gt $t0+([Math]::Max(($span-210),$stop)) -and $_.T -lt $t0+$span -and $null -ne $_.F })
+     if ($pre.Count -ge 3 -and $post.Count -ge 3) {
+         $p0=($pre | Measure-Object F -Average).Average
+--- a/BALi/Pruefstand.ps1
++++ b/BALi/Pruefstand.ps1
+@@ -41,7 +41,7 @@
+ 
+ function Save-BaliBench {
+     $meta=Read-BaliLine
+-    if ($meta -cnotmatch '^Bala-V3\.96 (TMC222|AMIS30624) (TOF|Pendel) (\d+)$') { throw 'Pruefstandskopf fehlt.' }
++    if ($meta -cnotmatch '^Bala-V3\.9[67] (TMC222|AMIS30624) (TOF|Pendel) (\d+)$') { throw 'Pruefstandskopf fehlt.' }
+     $motor=$Matches[1]; $kind=$Matches[2]; $n=[int]$Matches[3]
+     $status=Read-BaliLine
+     if ($status -notlike 'Ergebnis: *' -or $n -gt 2400 -or ($kind -eq 'TOF' -and ($n%20 -or $n -gt 180))) { throw 'Pruefstandsdaten unplausibel.' }
+--- a/BALi/LearnDist.md
++++ b/BALi/LearnDist.md
+@@ -4,7 +4,7 @@
+ 2. `LearnDist.cmd` doppelt anklicken. Das Fenster zeigt den erkannten ST-LINK-Port an. Bei mehreren Boards im Ordner BALi beispielsweise `.\LearnDist.cmd -Port COM11` starten.
+ 3. Das Fahrzeug sichern, ein festes Ziel ausrichten und M_LearnDistCtrl starten. Während der Fahrt bricht B1 die Messung ab. Das Fahrzeug sendet auch bei Abbruch die bis dahin erfassten Werte.
+ 4. Nach dem Motorstopp die Übertragung abwarten. Die Meldung im PC-Fenster bestätigt das Speichern. Mit **Strg+V** die Kurzdiagnose in den Chat einfügen. Für die komplette Zeitreihe zusätzlich die CSV-Datei anhängen.
+-5. Bei einer Unterbrechung das Fenster offen lassen und die Messung erneut senden. Ab V3.52 im Lernmenue **USB erneut** waehlen. Am Ergebnisbildschirm sendet **B1** erneut.
++5. Bei ReifenHyst gibt es keinen Wiederholversand. Bei einer Unterbrechung anderer Tests das Fenster offen lassen und die Messung erneut senden. Ab V3.52 im Lernmenue **USB erneut** waehlen. Am Ergebnisbildschirm sendet **B1** erneut.
+ 6. Die CMD wartet nach dem Speichern auf die naechste Messung. **Q** im Konsolenfenster beendet die Aufzeichnung.
+ 
+ Die Daten liegen unter `BALi\Messdaten\LearnDist_Datum_Uhrzeit_Millisekunden`. Die TXT-Datei enthält Diagnose und Parametersätze, die CSV-Datei enthält die Zeitreihe mit Semikolon und Dezimalkomma. Die Versuchsnummer verbindet beide Dateien. Die automatische Zwischenablage lässt sich mit `-NoClipboard` abschalten.
+@@ -25,6 +25,20 @@
+ | V3.94 | Die Mechanikzentrierung zielt auf ±0,2°. Nach 6 s darf sie ±0,6° akzeptieren. Vor M1 sind bis zu 8 s Korrekturzeit und 8,9 s bis zur Freigabe möglich. Bei spätem M1 kann das Zeitfenster vor M2 kürzer sein. 500 ms Ruhe bleiben erforderlich. |
+ | V3.95 | Die automatische Ausrichtung darf bei bis zu ±8° beginnen. Der motorlose InitTest bleibt bei ±5°. Im aktiven Mechanikprofil schaltet `pitchKipp` bei ±12° ab. Die gesonderte Fahrgrenze von +10° und −10° bzw. −12° ab Kippstart bleibt erhalten. Alle Regleroptionen melden dieselbe Firmwareversion. |
+ | V3.96 | **dyn.MassVert** erhält bis zu 16 s Zentrierzeit, drei Schrittintervalle, eine späte Toleranz von ±0,8° und eine überwachte Rückstellung. Die Serie vergleicht sechs Profilpaare. Neu sind zwei motorlose Prüfstandstests und die Berechnung einer möglichen Anschlussbeschleunigung ohne Motoreingriff. |
++| V3.97 | **ReifenHyst** ergänzt die TOF-Korrekturtabelle, langsame Winkelstufen, geschlossene Zyklen, Halteversuche und vier Rampen. Format 35 liefert synchrone Messwerte für die Auswertung von Restweg, Bewegungsbeginn und Zweigabstand. Das Play-Modell ist rein diagnostisch. |
++
++### V3.97 im Versuch
++
++[Vorlesungsskript zur Reifenhysterese](BALi_V3.97_Reifenhysterese.pdf) mit Zeichnung Rev. 1.6 und Messdaten der Profile B und C.
++
++1. `LearnDist.cmd` vor dem Versuch öffnen. `ReifenHyst.ps1` muss neben `LearnDist.ps1`, `Mechanik.ps1` und `Pruefstand.ps1` liegen. USART2 bleibt bei 115200 Baud, 8N1. Für Format 35 ist kein USB-Replay möglich.
++2. **InitTest**, dann **Stand 15s** prüfen. Das Fahrzeug gegen Umfallen sichern. Die Sicherung darf während eines gültigen Laufs keine Kraft einleiten. B1 beendet den Versuch.
++3. **TOF Geometrie** mit ortsfester Radachse und senkrechtem Ziel bei 75 ±10 mm horizontal ab TOF bei 0° durchführen. Die neun Punkte von −10° bis +10° liefern die Abweichung zur mittleren Achsdistanz bei 0°. Die Firmware verwirft die Tabelle bei mehr als 3 mm Stichprobenstreuung je Punkt oder mehr als 5 mm Abweichung. Der Nullpunkt muss im Referenzfenster liegen. Ein neuer InitTest, Neustart oder neue Kalibrierung verwerfen die bisherige Tabelle. Nach Montageänderung oder Fahrzeugwechsel neu kalibrieren.
++4. Achse freigeben, Sicherung und Ziel beibehalten. **ReifenHyst** mit **Stufen ±4°** beginnen. Erst nach Prüfung des Verlaufs auf ±6° und ±8° steigern. Jede Auswahl fährt dreimal 0 → +A → −A → 0, im zweiten Zyklus mit umgekehrten Vorzeichen. Stufenabstand 0,5°, Sollrate 0,5°/s, Ruhe 500 ms. **Halt 3/5/7** durchläuft je einmal ±3°, ±5°, ±7° mit 3 s Ruhe. **H1 bis H4** fahren je einen Zyklus ±4° mit 0,5 / 1 / 2 / 4°/s. Die erreichbare Istgeschwindigkeit hängt von den Reifen und vom Treiber ab.
++5. Die Mechanikfreigabe verlangt anfangs ±0,2°, ab 6 s höchstens ±0,3°. Jede Haltezeit setzt höchstens 0,3° Sollabweichung und 0,3°/s gefilterte Drehrate voraus. Nach 4 s zusätzlicher Wartezeit bricht der Versuch ab. Im aktiven Test gelten zusätzlich 9° absolut, 1,5° Folgefehler, 150 ms ohne synchrones Messpaar und 480 s Gesamtdauer. Weg-, Treiber-, Gyro- und Taktwachen bleiben aktiv. `LEARN_TIRE=0` sperrt den Test. Fahr- und Standregler verwenden keine Reifenkompensation.
++6. Nur neue quittierte TOF-Werte werden mit MPU und Radpaar auf das TOF-Leseende bezogen. Beide Zeitabstände dürfen jeweils höchstens 7 ms betragen. Die optische Messzeit bleibt unbekannt. Die Korrektur ist linear interpoliert und gilt nur für die Reifenanalyse.
++7. Die CSV enthält die 49-ms-Proben, die TXT die Auswertung, `_Beginn.csv` die Ereignisse und die SVG die Kennlinie mit zentrierter Glättung. Ast 1 ist die Nullreferenz, 2 bis 4 sind die drei Teilbewegungen. Jede Richtung bezieht sich auf den Sollwinkelverlauf. Die Schwelle je Zyklus beträgt max(3 mm, 3·√2·σ) aus der Nullreferenz. Pro Ast werden der erste TOF-Hinweis und der erste mindestens fünf Proben und 180 ms lang bestätigte Ausschlag mit mindestens 1 mm gleichgerichtetem Achsweg getrennt ausgewiesen. Lücken über 70 ms unterbrechen die Bestätigung.
++8. `Rest_mm` ist Achsweg minus korrigiertem TOF-Weg. Auch Schrittverluste, Schlupf und Geometriefehler können dazu beitragen. `Play_Grad` ist ein Vergleichsmodell mit 1° angenommener Halbbreite. Der mittlere Zweigabstand in mm vergleicht die TOF-Wege in 0,5°-Klassen des Istwinkels. Kein Wert ändert die Reglerparameter. Die Drift der Haltephasen ist noch keine identifizierte Zeitkonstante.
+ 
+ ### V3.96 im Versuch
+ 
+diff --git a/BALi/Inc/learnTire.inc b/BALi/Inc/learnTire.inc
+new file mode 100644
+--- /dev/null
++++ b/BALi/Inc/learnTire.inc
+@@ -0,0 +1,137 @@
++// ReifenHyst. Die Mechanik-Freigabe und alle Weg-, Treiber- und
++// Zeitwachen bleiben aktiv. Nur der Sollwinkel folgt einem neuen Ablauf.
++static const char *const tireNames[]={
++    "Stufen +/-4 x3","Stufen +/-6 x3","Stufen +/-8 x3","Halt 3/5/7",
++    "H1 0.5 Grad/s","H2 1 Grad/s","H3 2 Grad/s","H4 4 Grad/s","Zurueck"
++};
++static struct {
++    uint32_t previous,phaseMs,settled,lastRead,rows;
++    unsigned leg,cycle;
++    float target;
++    bool hold,done;
++} tire;
++
++// Kalibrierung nur fuer den aktuellen Aufbau im RAM. Die neun Stuetzstellen
++// beziehen sich auf das feste Ziel bei 0 Grad, keine Aenderung am TOF-Treiber.
++static struct {
++    LearnVehicle *owner;
++    int mount;
++    float error[9];
++} tireCal;
++
++static bool TireCalibrate(void)
++{
++    tireCal.owner=NULL;
++    for (unsigned j=0;j<9;j++) {
++        float sum=0,sq=0;
++        for (unsigned k=0;k<20;k++) {
++            BenchRow *r=&samples.bench[j*20+k];
++            LearnTofGeometry g=LearnTof(r->pitch,r->raw);
++            if (g.horizontal<0) return false;
++            sum+=g.axisMm;
++            sq+=g.axisMm*g.axisMm;
++        }
++        // Unruhige Punkte oder ein verschobenes Ziel sperren den Test.
++        if (sq-sum*sum/20.0f>19*9.0f) return false;
++        tireCal.error[j]=sum/20;
++    }
++    float base=tireCal.error[4];
++    if (fabsf(base-TOF_X_MM-LEARN_REF_MM)>LEARN_REF_TOL_MM) return false;
++    for (unsigned j=0;j<9;j++) {
++        tireCal.error[j]-=base;
++        if (fabsf(tireCal.error[j])>5.0f) return false;
++    }
++    tireCal.owner=vehicle;
++    tireCal.mount=vehicle->params.mountCdeg;
++    return true;
++}
++
++static float TireCorrection(float deg)
++{
++    float u=fminf(8,fmaxf(0,(deg+10)*0.4f));
++    unsigned i=u>=8 ? 7 : (unsigned)u;
++    return tireCal.error[i]+(u-i)*(tireCal.error[i+1]-tireCal.error[i]);
++}
++
++// Stufen und Rampen bilden geschlossene Schleifen 0,+A,-A,0.
++// Bei den Stufen die Anfangsrichtung je Durchlauf abwechseln.
++static const char *TireAdvance(Balancer_t *b)
++{
++    unsigned mode=b->tireTest;
++    if (!mode || !b->mechanicsActive || tire.done) return NULL;
++    uint32_t now=b->pIMU->sampleMs;
++    uint32_t dt=now-tire.previous;
++    tire.previous=now;
++    if (!tire.leg) {
++        tire.leg=tire.cycle=1;
++        tire.phaseMs=now;
++        tire.hold=true; // 1 s Nullreferenz fuer die Streuung
++        return NULL;
++    }
++    float deg=b->pIMU->pitch*57.29578f;
++    if (!isfinite(deg) || !dt || dt>21) return "Reifen Takt";
++    if (tire.hold) {
++        // Erst nach ruhigem Einlaufen messen. Drift in der Haltephase
++        // sichtbar lassen, aber nie unbegrenzt auf Beruhigung warten.
++        if (fabsf(deg-tire.target)>0.30f || fabsf(b->learnEffectiveD)>0.30f)
++            tire.settled=0;
++        else if (!tire.settled) tire.settled=now;
++        unsigned rest=tire.leg==1 ? 1000 : mode==4 ? 3000 : 500;
++        if (now-tire.phaseMs>rest+4000u) return "Reifen unruhig";
++        if (!tire.settled || now-tire.settled<rest) return NULL;
++        float amp=mode<=3 ? 2+2*mode : mode==4 ? 1+2*tire.cycle : 4;
++        if (tire.cycle==2 && mode<=3) amp=-amp;
++        float end=tire.leg==2 ? amp : tire.leg==3 ? -amp : 0;
++        if (tire.target==end) {
++            if (++tire.leg>4) {
++                if (mode>=5 || tire.cycle==3) { tire.done=true; return NULL; }
++                ++tire.cycle;
++                tire.leg=1;
++                tire.phaseMs=now;
++                tire.settled=0;
++                return NULL;
++            }
++        }
++        end=tire.leg==2 ? amp : tire.leg==3 ? -amp : 0;
++        tire.target=mode<=3 ? tire.target+(end>tire.target ? 0.5f : -0.5f) : end;
++        tire.hold=false;
++        tire.settled=0;
++    }
++    float rate=mode<=5 ? 0.5f : (float)(1u<<(mode-6));
++    float diff=tire.target-b->tireRefDeg,step=rate*dt*0.001f;
++    if (fabsf(diff)<=step) {
++        b->tireRefDeg=tire.target;
++        tire.hold=true;
++        tire.phaseMs=now;
++    } else b->tireRefDeg+=diff>0 ? step : -step;
++    return NULL;
++}
++
++static void TireBegin(Balancer_t *b)
++{
++    SeriesLine("BEGIN BALi 35");
++    SeriesLine("%s %s ReifenHyst %u",SW_Version,LearnMotor(b->pStepL->icType.value),b->tireTest);
++    for (unsigned i=0;i<9;i++) SeriesLine("K %u %ld",i,lroundf(1000*tireCal.error[i]));
++}
++
++// 32-Bit-Zeiten ab Motorstart. Nur neue quittierte Messungen ausgeben.
++// MPU und Radpaar wie beim Translationsnachweis ans Leseende projizieren.
++static void TireSample(Balancer_t *b,uint32_t ms)
++{
++    uint32_t t=b->learnTofMs-learn.started;
++    uint32_t dp=t-ms,dw=b->learnPairMs-b->learnTofMs;
++    if (!b->learnTofNew || t<=tire.lastRead || dp>LEARN_SYNC_MS ||
++        dw>LEARN_SYNC_MS || !isfinite(b->learnWheelV)) return;
++    b->learnTofNew=false;
++    float deg=b->pIMU->pitch*57.29578f+b->learnEffectiveD*0.001f*dp;
++    LearnTofGeometry g=LearnTof(lroundf(deg*100),b->pTOF->distanceFromTOF);
++    if (g.horizontal<0 || fabsf(deg)>10) return;
++    float wheel=0.5f*STEP_MM*zero.wheelSum-b->learnWheelV*0.001f*dw;
++    tire.lastRead=t;
++    SeriesLine("%lu;%lu;%lu;%u;%u;%u;%ld;%ld;%ld;%ld;%u;%ld;%ld;%d;%d",
++        (unsigned long)t,(unsigned long)dp,(unsigned long)dw,tire.cycle,tire.leg,
++        tire.hold,lroundf(1000*b->tireRefDeg),lroundf(1000*deg),
++        lroundf(100*b->learnEffectiveD),lroundf(1000*wheel),b->pTOF->distanceFromTOF,
++        lroundf(1000*g.axisMm),lroundf(1000*TireCorrection(deg)),b->prevPosL,b->prevPosR);
++    ++tire.rows;
++}
+diff --git a/BALi/ReifenHyst.ps1 b/BALi/ReifenHyst.ps1
+new file mode 100644
+--- /dev/null
++++ b/BALi/ReifenHyst.ps1
+@@ -0,0 +1,175 @@
++# V3.97, Format 35. Nur synchrone Proben. Alle Wege vorwaerts positiv.
++function Write-TireGraph($rows,$base) {
++    $scale=4.0
++    foreach($r in $rows) {
++        $scale=[math]::Max($scale,[math]::Max([math]::Abs($r.TOF_mm),[math]::Abs($r.Achse_mm)))
++    }
++    $scale=[math]::Ceiling($scale)
++    $v=[Text.StringBuilder]::new()
++    [void]$v.AppendLine('<svg xmlns="http://www.w3.org/2000/svg" width="960" height="580" viewBox="0 0 960 580"><rect width="100%" height="100%" fill="white"/><g font-family="Arial" fill="#163751"><text x="54" y="35" font-size="24">BALi   /   ReifenHyst   |   Weg gegen gemessenen Pitch</text>')
++    [void]$v.AppendLine('<text x="54" y="66" fill="#007878">Pitch steigt</text><text x="216" y="66" fill="#cc5026">Pitch sinkt</text><text x="375" y="66" fill="#657489">Achse kinematisch</text><text x="610" y="66">5-Punkt-Mittel je Zweig</text>')
++    foreach($i in -8,-6,-4,-2,0,2,4,6,8) {
++        $x=480+45*$i
++        [void]$v.AppendLine("<path d='M$x 90 V500' stroke='#dde4ea'/><text x='$x' y='525' text-anchor='middle'>$i</text>")
++    }
++    foreach($i in -1,0,1) {
++        $y=295-200*$i
++        [void]$v.AppendLine("<path d='M75 $y H885' stroke='#9bb0c2'/><text x='63' y='$y' text-anchor='end'>$($scale*$i)</text>")
++    }
++    foreach($field in 'Achse_mm','TOF_mm') {
++        # Zentriert mitteln. Ein nachlaufender Filter wuerde selbst
++        # einen scheinbaren Abstand der beiden Zweige erzeugen.
++        $prev=$null
++        for ($k=0;$k -lt $rows.Count;$k++) {
++            $r=$rows[$k]
++            if (!$prev -or $r.ms-$prev.ms -gt 70 -or $r.Ast -ne $prev.Ast -or $r.Zyklus -ne $prev.Zyklus) {
++                if ($prev) { [void]$v.AppendLine("'/>") }
++                $color=if ($field -eq 'Achse_mm') {'#657489'} elseif ($r.Richtung -gt 0) {'#007878'} else {'#cc5026'}
++                [void]$v.Append("<polyline fill='none' stroke='$color' stroke-width='1.5' points='")
++            }
++            $sum=$r.$field; $count=1
++            for ($offset=1;$offset -le 2 -and $k -ge $offset -and $k+$offset -lt $rows.Count;$offset++) {
++                $left=$rows[$k-$offset]; $right=$rows[$k+$offset]
++                if ($left.Ast -ne $r.Ast -or $right.Ast -ne $r.Ast -or
++                    $left.Zyklus -ne $right.Zyklus -or $r.ms-$rows[$k-1].ms -gt 70 -or
++                    $rows[$k-$offset+1].ms-$left.ms -gt 70 -or $right.ms-$rows[$k+$offset-1].ms -gt 70) {break}
++                $sum+=$left.$field+$right.$field; $count+=2
++            }
++            $x=[int](480+45*$r.Pitch_Grad)
++            $y=[int](295-200*$sum/$count/$scale)
++            [void]$v.Append("$x,$y ")
++            $prev=$r
++        }
++        if ($prev) { [void]$v.AppendLine("'/>") }
++    }
++    [void]$v.AppendLine('<text x="430" y="556">Pitch [Grad]</text><text x="22" y="320" transform="rotate(-90 22 320)">Weg [mm]</text></g></svg>')
++    Set-Content "$base.svg" $v.ToString() -Encoding UTF8
++}
++
++function Save-BaliTire {
++    $meta=Read-BaliLine
++    if ($meta -cnotmatch '^Bala-V3\.97 (TMC222|AMIS30624) ReifenHyst ([1-8])$') { throw 'Reifenkopf fehlt.' }
++    $motor=$Matches[1]; $mode=[int]$Matches[2]
++    $cal=@(for ($j=0;$j -lt 9;$j++) {
++        if ((Read-BaliLine) -cnotmatch "^K $j (-?\d+)$" -or [math]::Abs([int]$Matches[1]) -gt 5000) {throw 'Kalibrierung defekt.'}
++        [int]$Matches[1]
++    })
++    $last=0; $miss=0; $n=0
++    $rows=@(while ($true) {
++        $line=Read-BaliLine
++        if ($line -cmatch '^Ergebnis: .+$') { $status=$line; break }
++        if ($line -cnotmatch '^\d+(?:;-?\d+){14}$' -or ++$n -gt 12000) {throw "Reifenprobe defekt bei $last ms."}
++        [int[]]$a=$line.Split(';')
++        $t=$a[0]; $p=$a[7]/1000.0
++        if ($t -le $last -or $t -gt 481000 -or ($last -and $t-$last -lt 30) -or
++            $a[1] -notin (0..7) -or $a[2] -notin (0..7) -or $a[3] -notin (0..3) -or $a[4] -notin (0..4) -or
++            $a[5] -notin 0,1 -or [math]::Abs($p) -gt 10 -or [math]::Abs($a[6]) -gt 8000 -or
++            $a[10] -le 0 -or $a[10] -gt 120 -or $a[11] -lt 0) { throw "Reifenprobe unplausibel bei $t ms." }
++        $u=($p+10)/2.5; $j=[Math]::Min(7,[int][Math]::Floor($u))
++        if ([math]::Abs($cal[$j]+($u-$j)*($cal[$j+1]-$cal[$j])-$a[12]) -gt 3) {throw 'TOF-Korrektur inkonsistent.'}
++        if ($last -and $t-$last -gt 70) { $miss++ }
++        $last=$t
++        $dir=if ($a[4] -lt 2) {0} elseif ($a[4] -eq 3) {-1} else {1}
++        if ($mode -le 3 -and $a[3] -eq 2) { $dir=-$dir }
++        [pscustomobject]@{ms=$t;MPU_Lag_ms=$a[1];Rad_Lag_ms=$a[2];Zyklus=$a[3];Ast=$a[4];Richtung=$dir;Halt=$a[5]
++            Soll_Grad=$a[6]/1000.0;Pitch_Grad=$p;Gyro_Grad_s=$a[8]/100.0;Rad_mm=$a[9]/1000.0;Roh_mm=$a[10]
++            Distanz_mm=$a[11]/1000.0;Korrektur_mm=$a[12]/1000.0;Ziel_mm=($a[11]-$a[12])/1000.0;Links=$a[13];Rechts=$a[14]
++            Achse_mm=$null;TOF_mm=$null;Rest_mm=$null;Play_Grad=$null;Schwelle_mm=$null}
++    })
++    if ((Read-BaliLine) -cne "END BALi $n") {throw 'Reifenblock unvollstaendig.'}
++    $folder=New-Item -ItemType Directory -Force -Path $OutputDirectory
++    $base=Join-Path $folder.FullName ("LearnDist_$(Get-Date -Format 'yyyyMMdd_HHmmss_fff')_$($motor)_ReifenHyst$mode")
++    $report=@($meta,$status,"Reifen $n frische Proben | Luecken >70 ms $miss","Kalibrierung -10..10 Grad in um | $cal")
++    if ($status -ne 'Ergebnis: Reifen beendet') {$report+='WARNUNG Teilversuch. Keine Parameterfreigabe.'}
++    $plot=[Collections.Generic.List[object]]::new()
++    $events=[Collections.Generic.List[object]]::new()
++    foreach ($cycle in 1,2,3) {
++        $part=@($rows | Where-Object Zyklus -eq $cycle)
++        if (!$part.Count) {continue}
++        $ref=@($part | Where-Object Ast -eq 1 | Select-Object -Last 20)
++        if ($ref.Count -lt 10) { $report+="WARNUNG Zyklus $cycle ohne Nullfenster";continue }
++        $z=($ref.Ziel_mm|Measure-Object -Average).Average
++        $p0=($ref.Pitch_Grad|Measure-Object -Average).Average
++        $w0=($ref.Rad_mm|Measure-Object -Average).Average
++        $ss=0.0;foreach($r in $ref){$ss+=($r.Ziel_mm-$z)*($r.Ziel_mm-$z)}
++        $limit=[Math]::Max(3.0,3*[Math]::Sqrt(2*$ss/($ref.Count-1)))
++        $play=0.0
++        foreach ($r in $part) {
++            # Play mit 1 Grad Test-Halbbreite. Kein identifizierter Reifenparameter.
++            $phi=$r.Pitch_Grad-$p0
++            $play=[Math]::Max($phi-1.0,[Math]::Min($phi+1.0,$play))
++            $r.Play_Grad=[math]::Round($play,3)
++            $r.Achse_mm=[math]::Round($r.Rad_mm-$w0+55*[math]::PI/180*$phi,4)
++            $r.TOF_mm=[math]::Round($z-$r.Ziel_mm,4)
++            $r.Rest_mm=[math]::Round($r.Achse_mm-$r.TOF_mm,4)
++            $r.Schwelle_mm=[math]::Round($limit,3)
++            if ($r.Ast -ge 2) {$plot.Add($r)}
++        }
++        $report+="Reifen Zyklus $cycle | Schwelle $([math]::Round($limit,2)) mm"
++        $origin=$ref
++        $ratePeak=0.0
++        # Reale mittlere Rate fuer jedes Rampensegment getrennt ermitteln.
++        $rampStart=$null
++        foreach ($r in $part) {
++            if ($r.Halt) { $rampStart=$null; continue }
++            if (!$rampStart) { $rampStart=$r;continue }
++            if ($r.ms-$rampStart.ms -ge 500) {
++                $speed=1000*($r.Pitch_Grad-$rampStart.Pitch_Grad)/($r.ms-$rampStart.ms)
++                $ratePeak=[math]::Max($ratePeak,[math]::Abs($speed))
++                $rampStart=$r
++            }
++        }
++        $report+="Reifen Rate | Maximum ueber 0,5 s $([math]::Round($ratePeak,2)) Grad/s"
++        foreach ($leg in 2,3,4) {
++            $b=@($part|Where-Object Ast -eq $leg)
++            if (!$b.Count) {break}
++            $x0=($origin.TOF_mm|Measure-Object -Average).Average
++            $a0=($origin.Achse_mm|Measure-Object -Average).Average
++            $first=$ok=$null; $hits=0; $sign=0; $prev=0
++            foreach($r in $b) {
++                $dx=$r.TOF_mm-$x0; $da=$r.Achse_mm-$a0
++                $sg=[math]::Sign($dx)
++                if ($sg -ne $sign -or $r.ms-$prev -gt 70 -or [math]::Abs($dx) -lt $limit) {$hits=0}
++                $prev=$r.ms; $sign=$sg
++                if ([math]::Abs($dx) -lt $limit) {continue}
++                if (!$first) {$first=$r}
++                if (!$hits) {$start=$r}
++                $hits++
++                if ($hits -ge 5 -and $r.ms-$start.ms -ge 180 -and $sg*$da -ge 1) {
++                    $ok=$start;break
++                }
++            }
++            $hint=if ($first) {$first.Pitch_Grad} else {'offen'}
++            $angle=if ($ok) {$ok.Pitch_Grad} else {'offen'}
++            $report+="Reifen $cycle/$leg | TOF zuerst $hint | bestaetigter Beginn $angle Grad"
++            $events.Add([pscustomobject]@{Zyklus=$cycle;Ast=$leg;Richtung=$b[0].Richtung;Hinweis_ms=$first.ms;Hinweis_Grad=$hint;Beginn_ms=$ok.ms;Beginn_Grad=$angle;Bewegung=if($ok){$sign};Schwelle_mm=[math]::Round($limit,3)})
++            $origin=@($b|Select-Object -Last 8)
++            if ($mode -eq 4 -and $leg -lt 4) {
++                $hold=@($b|Where-Object Halt -eq 1)
++                if ($hold.Count -gt 5 -and $hold[-1].ms-$hold[0].ms -ge 2900) {
++                    $early=($hold[0..4].TOF_mm|Measure-Object -Average).Average
++                    $late=($hold[-5..-1].TOF_mm|Measure-Object -Average).Average
++                    $report+="Reifen Halt $($hold[0].Soll_Grad) Grad | Drift $([math]::Round($late-$early,2)) mm"
++                }
++            }
++        }
++        # Gleiches Istwinkelband auf beiden Aesten, keine Zeitintegration.
++        $bins=@{}
++        foreach ($r in $part) {
++            if (!$r.Richtung) {continue}
++            $k=[int][math]::Round(2*$r.Pitch_Grad)
++            if (!$bins.ContainsKey($k)) {$bins[$k]=@(0.0,0,0.0,0)}
++            $i=if($r.Richtung -gt 0){0}else{2}
++            $bins[$k][$i]+=$r.TOF_mm; $bins[$k][$i+1]++
++        }
++        $width=@(foreach($v in $bins.Values){if($v[1] -ge 3 -and $v[3] -ge 3){[math]::Abs($v[0]/$v[1]-$v[2]/$v[3])}})
++        if ($width.Count) { $report+="Reifen Zweigabstand | Mittel $([math]::Round(($width|Measure-Object -Average).Average,2)) mm | $($width.Count) Winkelklassen" }
++    }
++    if ($rows.Count) {$rows|Export-Csv "$base.csv" -NoTypeInformation -Encoding UTF8 -Delimiter ';'}
++    if ($events.Count) {$events|Export-Csv "$($base)_Beginn.csv" -NoTypeInformation -Encoding UTF8 -Delimiter ';'}
++    if ($plot.Count) {Write-TireGraph $plot $base}
++    $text=$report -join [Environment]::NewLine
++    Set-Content "$base.txt" $text -Encoding UTF8
++    Show-BaliTest $text $base
++    if (!$NoClipboard){try{Set-Clipboard -Value $text}catch{Write-Warning 'Zwischenablage nicht verfuegbar.'}}
++}

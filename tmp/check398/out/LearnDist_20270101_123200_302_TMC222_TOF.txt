@@ -1,0 +1,5 @@
+﻿Bala-V3.97 TMC222 TOF 100
+Ergebnis: TOF Zeitgrenze
+Proben 100 | groesster Abstand 15971 ms
+Kalibrierung 5/9 | Fehler abs. Mittel 0.124 max 0.32 Grad | im Punkt max 239 ms
+WARNUNG Teilmessung ohne Freigabe zur Identifikation.

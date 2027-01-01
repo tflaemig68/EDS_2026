@@ -1,0 +1,5 @@
+﻿Bala-V3.98 TMC222 TOF 180
+Ergebnis: Abbruch B1
+Proben 180 | groesster Abstand 1049 ms
+Kalibrierung 9/9 | Fehler abs. Mittel 0 max 0 Grad | im Punkt max 49 ms
+WARNUNG Teilmessung ohne Freigabe zur Identifikation.

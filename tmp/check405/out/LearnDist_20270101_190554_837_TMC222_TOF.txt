@@ -1,0 +1,24 @@
+﻿Bala-V4.05 TMC222 TOF 180
+Ergebnis: TOF beendet
+Proben 180 | groesster Abstand 49 ms
+Kalibrierung Ende 82110 ms | Soll/Ist 0/-0.03 Grad | Spitze 10.05 Grad | L/R 0/0 Schritte
+Kalibrierung Pitch aus IC 0 Grad | MPU minus IC -0.03 Grad
+Kalibrierung letzter TOF 82102 ms | Pitch -0.03 Grad | Achse 155 mm
+Diagnose Ruhe ab 500 ms | laengste Zeit ueber 1,20 Grad 147 ms | MPU-Verlauf 180 Takte
+Diagnose Start Pitch 0.25 Grad | Gyro 0.03 Grad/s | letzte gueltige Achse 154 mm | Ziel 140..170 mm
+Diagnose Start gesperrt: MPU-Takte Pitch/Gyro 0/0 | TOF-Abfragen fehlend/Abstand 1/0
+Diagnose Fixierung Sperren/Fortsetzungen 1/1 | letzte Pruefung 560 ms | Differenz abs 1.25 Grad
+Diagnose Ruhefenster 504 ms | Pitchhub 0.23 Grad | Gyro Mittel/Spitze 0.241/6.38 Grad/s | ruhig | Zeitlimit 4000 ms
+Diagnose Verlauf | max abs Alpha 1 Grad/s^2 | RMS Acc/Gyro vor/nach 0.04/0.02 Grad
+Diagnose letzter MPU-Takt 81753 ms | Gyro/Acc/korr 0,08/0,12/0,1 Grad | BetaS 0,06 Grad | xS/Reserve 0,14/14,86 mm
+Kalibrierung 9/9 | Fehler abs. Mittel 0.001 max 0.25 Grad | im Punkt max 49 ms
+Kalibrierung Soll/Ist 0,00/0,013 Grad | IC 0,050 Grad | MPU-IC -0,038 Grad | Faktor dMPU/dIC offen | Gyro/Acc/korr 0,000/0,000/0,000 Grad | BetaS 0,000 Grad | xS/Reserve 0,000/15,000 mm | Achse 155,00 mm | Delta 0 Grad 0,00 mm | Sigma 0 mm
+Kalibrierung Soll/Ist 2,50/2,500 Grad | IC 2,550 Grad | MPU-IC -0,050 Grad | Faktor dMPU/dIC 0,9950 | Gyro/Acc/korr 2,500/2,500/2,500 Grad | BetaS 0,000 Grad | xS/Reserve 0,000/15,000 mm | Achse 155,25 mm | Delta 0 Grad 0,25 mm | Sigma 0 mm
+Kalibrierung Soll/Ist 5,00/5,000 Grad | IC 5,050 Grad | MPU-IC -0,050 Grad | Faktor dMPU/dIC 0,9975 | Gyro/Acc/korr 5,000/5,000/5,000 Grad | BetaS 0,000 Grad | xS/Reserve 0,000/15,000 mm | Achse 155,50 mm | Delta 0 Grad 0,50 mm | Sigma 0 mm
+Kalibrierung Soll/Ist 7,50/7,500 Grad | IC 7,550 Grad | MPU-IC -0,050 Grad | Faktor dMPU/dIC 0,9983 | Gyro/Acc/korr 7,500/7,500/7,500 Grad | BetaS 0,000 Grad | xS/Reserve 0,000/15,000 mm | Achse 155,75 mm | Delta 0 Grad 0,75 mm | Sigma 0 mm
+Kalibrierung Soll/Ist 10,00/10,000 Grad | IC 10,050 Grad | MPU-IC -0,050 Grad | Faktor dMPU/dIC 0,9988 | Gyro/Acc/korr 10,000/10,000/10,000 Grad | BetaS 0,000 Grad | xS/Reserve 0,000/15,000 mm | Achse 156,00 mm | Delta 0 Grad 1,00 mm | Sigma 0 mm
+Kalibrierung Soll/Ist -2,50/-2,500 Grad | IC -2,450 Grad | MPU-IC -0,050 Grad | Faktor dMPU/dIC 1,0050 | Gyro/Acc/korr -2,500/-2,500/-2,500 Grad | BetaS 0,000 Grad | xS/Reserve 0,000/15,000 mm | Achse 154,75 mm | Delta 0 Grad -0,25 mm | Sigma 0 mm
+Kalibrierung Soll/Ist -5,00/-5,000 Grad | IC -4,950 Grad | MPU-IC -0,050 Grad | Faktor dMPU/dIC 1,0025 | Gyro/Acc/korr -5,000/-5,000/-5,000 Grad | BetaS 0,000 Grad | xS/Reserve 0,000/15,000 mm | Achse 154,50 mm | Delta 0 Grad -0,50 mm | Sigma 0 mm
+Kalibrierung Soll/Ist -7,50/-7,500 Grad | IC -7,450 Grad | MPU-IC -0,050 Grad | Faktor dMPU/dIC 1,0017 | Gyro/Acc/korr -7,500/-7,500/-7,500 Grad | BetaS 0,000 Grad | xS/Reserve 0,000/15,000 mm | Achse 154,25 mm | Delta 0 Grad -0,75 mm | Sigma 0 mm
+Kalibrierung Soll/Ist -10,00/-10,000 Grad | IC -9,950 Grad | MPU-IC -0,050 Grad | Faktor dMPU/dIC 1,0013 | Gyro/Acc/korr -10,000/-10,000/-10,000 Grad | BetaS 0,000 Grad | xS/Reserve 0,000/15,000 mm | Achse 154,00 mm | Delta 0 Grad -1,00 mm | Sigma 0 mm
+WARNUNG Abweichung mindestens 1 mm. Geometrie pruefen.

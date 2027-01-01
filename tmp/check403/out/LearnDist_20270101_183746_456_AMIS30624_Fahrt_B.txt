@@ -1,0 +1,111 @@
+﻿Bala-V4.03 LearnDistCtrl | Motor L/R AMIS30624/AMIS30624
+Ergebnis: Neigung fehlt
+Versuche: 1 | Messwerte: 440 | Takt: 7 ms
+Profil Fahrt | Dauer 7459 ms | Ruhig ab 1862 ms | Fahrt ab 3059 ms
+Referenz horizontal 75 +/- 10 mm ab TOF
+Kippstart 3045 ms | Grenze 10000 um | Timeout 710 ms
+Impuls 9500 um | 460 ms | Ziel -10000 mGrad | Freigabe 500..1500 mGrad | Spitze 25000 um/s
+Translation ab 0 ms | Timeout 0 ms | Aufrichten 18000 mGrad/s
+Kippplateau 300 ms
+Kipp-D 25 Prozent | Abfangen 100 Prozent | Grundgrenze +/- 10000 mGrad
+Fahrt mGrad | Start +/- 4000 | Startsigma 1000 | Ab Impuls -12000/+10000 | Pendelsigma 3600
+Gyro [mdeg/s] Referenz 3833 | vorhanden 1 | MPU kalibriert 1
+Treiber L AMIS30624 | IRun 15 | IHold 7 | Vmax 0 | Vmin 1 | Acc 4 | Step 3 | PWM 1
+Treiber R AMIS30624 | IRun 15 | IHold 7 | Vmax 0 | Vmin 1 | Acc 4 | Step 3 | PWM 1
+Fahrzeug AMIS30624 | Bias 3833 | Sigma 44 | gueltig 1 | Montage cGrad 0
+D-Filter Alpha100 70
+Variante B | Abfangen bis 8000 ms | Balance ab 343 ms | Rueckfuehrung 28 ms
+Abfangfenster: +/-500 cdeg fuer 250 ms
+Lerntest: Pitch-PD KP 30 KD 450 | a/v/Vorlauf max 1500 mm/s2 / 60 mm/s / 16 Schritte | Kaskade -10 mm
+Rueck25 | Kx100 100 | Kv1000 50 | PitchMax_mdeg 500 | Filter_ms 0
+Gyro Z Offset [0.001 Grad/s]: 3833 | Sigma 67 | beibehalten
+Startphase: 42 Proben | letzte bei 2447 ms | Freigabe
+Startvorschau: Objekt horizontal 81 mm ab Sensor
+Handreferenz mGrad: -1123 | Sigma 141
+Reset L/R: Init 1/1 | Lauf 0/0 | I2C-Fehler 0/0
+Reifen | Eindruck um 2000 | Kontakt um 30000 | Achshoehe um 53000
+Geometrie: Rad_um 345575 | Schritte 3200 | MPU/TOF ab Achse 65/60 mm
+Gyro-Vorzeichen: InitTest OK | Einzelrad 14 ms | Radpaar 49 ms
+FF Prozent 50 | Spitze 20000 um/s | Rampe 50 mm/s2
+Notch Prozent 50 | f0_mHz 2350 | Q 3
+Radkreis K 12 | PDmax 35 mm/s | Fenster 6 | g 9810 mm/s2
+Kv10 15 | Interpolation 7 ms | Fenster 6/28 | Schwellen 3/7 mm/s | Gyrogewicht 995/1000
+Hysterese: Umkehr ab 2 Mikroschritten
+MPU-Test: 41 Werte | Phase Handlage | max. dt 7 ms
+Letzte Probe [0.01 Grad]: Acc -132 Gyro 0 | Bias [0.001 Grad/s] 3833
+DMA USART2 | Freigabe -6000 mGrad | Anlauf Kd 100
+Fahrprofil Modus 3 Weg 10 Rampe 400 Plateau 100
+MPU AMIS30624 | InitTest gueltig 1 | Offset 3.833 Grad/s | Sigma 0.044 Grad/s | Montagekorrektur 0 Grad
+Gyro Z [Grad/s] Offset 3,833 | Streuung 0,067 | beibehalten
+Handlage ohne Gyro-Ruhetest | Offsetdifferenz 0 mGrad/s | Handbewegung Sigma 67 mGrad/s
+Variante B - Max |Delta v| 0,00 mm/s | Korrektur max 0,00 mm/s | Vorlauf roh max 0,00 Schritte
+Abfangen: 48 Takte | Pitch RMS 0,000 Grad | Vorlauf begrenzt 0
+Balance: 392 Takte | Pitch RMS 0,800 Grad | Vorlauf begrenzt 0
+Max |a| 33 mm/s2 | |v| 0,00 mm/s | Vorlauf/Rest 0/0 Schritte
+Begrenzte Takte a/v/Pos 0/0/0 von 440 | Abweichungen von 7 ms 0
+V388 SYNC Fenster 0 | davon mit Doppelbeleg 0 | Modus 3
+Zentrierung 1 | 0 bis 0 Grad | 2905 ms | 500 ms im Band +/-0.2 Grad ja | Ueberschwingen 0 Grad
+Zentrierung L/R-Paare 0 | Abstand Mittel - ms | volle Fenster 0
+Gyro-Diagnose 3 Fenster | Restbias 0,000 Grad/s | Spannweite 0,000 | Offset geschaetzt 3,833 Grad/s | konsistent, nicht uebernommen
+Fahrfreigabe bei -6 Grad nach 14 ms | Fanggrenze -10 Grad
+Pitchminimum gesamt -10,100 Grad nach 35 ms
+Keine Aufrichtfreigabe | 0 auswertbare Fenster
+Anfahren Fahranteil 66,7 % | gesperrt 1/3 | Kipp/Achse Gyro -0,12 / -0,12 mm/s
+Anfahren Radkreis | Mittel Soll/Ist/PD -0,46 / 0,00 / -0,11 mm/s | Fehler RMS 0,51 mm/s | PD begrenzt 0/3
+Stand | Achse 7 ms RMS 0,00 mm/s | Anteil kurz 0,0 % | mittleres Messalter 101,9 ms
+Einleitung | Achse 7 ms RMS 0,00 mm/s | Anteil kurz 33,3 % | mittleres Messalter 79,3 ms
+Anfahren | Achse 7 ms RMS 0,00 mm/s | Anteil kurz 100,0 % | mittleres Messalter 28,0 ms
+Bandsperre 2,35 Hz Q 3 | Mischung 50 % | Stand ab 500 ms
+Gyro RMS [Grad/s] korrigiert / Tiefpass / Sperre / wirksam 0,000 / 0,000 / 0,000 / 0,000
+Pitchwachstum 1 bis 6 s nicht auswertbar
+Kopplung im Stand ab 500 ms | 51 Radpaare | Kv 1,5 1/s | Aufloesung ca. 0,41 Hz
+PitchGyro_Grad | Maximum 1 bis <5 Hz zu klein | Sigma 0,0000
+PitchAcc_Grad | Maximum 1 bis <5 Hz zu klein | Sigma 0,0000
+Radweg_mm | Maximum 1 bis <5 Hz zu klein | Sigma 0,0000
+WegAchse_mm | Maximum 1 bis <5 Hz zu klein | Sigma 0,0000
+PitchGyro_Grad -> PitchAcc_Grad | r n/a | Phase am Gyro-Maximum n/a
+PitchGyro_Grad -> Radweg_mm | r n/a | Phase am Gyro-Maximum n/a
+PitchGyro_Grad -> WegAchse_mm | r n/a | Phase am Gyro-Maximum n/a
+PitchAcc_Grad -> Radweg_mm | r n/a | Phase am Gyro-Maximum n/a
+PitchAcc_Grad -> WegAchse_mm | r n/a | Phase am Gyro-Maximum n/a
+Radweg_mm -> WegAchse_mm | r n/a | Phase am Gyro-Maximum n/a
+Letzte 1,5 s: RMS P/D 0,00/0,22 mm/s2 | D/P n/a
+Pitch min/max -10,100 Grad bei 3080 ms / 0,000 Grad bei 1582 ms | Spitze-Spitze 10,100 Grad
+Letzte 1,5 s | Gyro - Signal zu klein fuer Phasenvergleich
+Letzte 1,5 s | L - Signal zu klein fuer Phasenvergleich
+Letzte 1,5 s | R - Signal zu klein fuer Phasenvergleich
+Wachstumsrate, Verdopplungszeit und Halbwertszeit: zu wenige Daten oder zu geringe Streuung
+Letzte 2 s: Mittel -0,121 Grad | Sigma 0,929 Grad | Trend 1,082 Grad/s
+Ruhiger Stand inkl. Nachlauf 0 ms | Rad abs L/R 0,00/0,00 mm | netto 0,00/0,00 mm
+Rueck25: Keine Fahrfreigabe mit Messwerten.
+AMIS30624 ohne TMC-Strommodell.
+Rad L | H=2 | Umkehr Ziel/IC 0/0 | Sperrfolgen 0 | gesperrte Takte 0
+Rad L pro s | Ziel/IC 0,00/0,00 | Sperrfolgen 0,00
+Rad R | H=2 | Umkehr Ziel/IC 0/0 | Sperrfolgen 0 | gesperrte Takte 0
+Rad R pro s | Ziel/IC 0,00/0,00 | Sperrfolgen 0,00
+Beide Raeder pro s | Umkehr Ziel/IC 0,00/0,00 | Sperrfolgen 0,00 | Sperrtakte 0,00
+Regler Kp 30 | Kd 450 | Alpha 0,70
+500 ms: Sigma [Grad], RMS P/D [mm/s2], D/P, Limit a/v [%], Rad L/R absolut und netto [mm]
+0-500 ms | 0,000 | 0/0 | n/a | 0,0/0,0 | abs 0,0/0,0 netto 0,0/0,0
+500-1000 ms | 0,000 | 0/0 | n/a | 0,0/0,0 | abs 0,0/0,0 netto 0,0/0,0
+1000-1500 ms | 0,000 | 0/0 | n/a | 0,0/0,0 | abs 0,0/0,0 netto 0,0/0,0
+1500-2000 ms | 0,000 | 0/0 | n/a | 0,0/0,0 | abs 0,0/0,0 netto 0,0/0,0
+2000-2500 ms | 0,000 | 0/0 | n/a | 0,0/0,0 | abs 0,0/0,0 netto 0,0/0,0
+2500-3000 ms | 0,000 | 0/0 | n/a | 0,0/0,0 | abs 0,0/0,0 netto 0,0/0,0
+Wachstum Sigma ab 500 ms: 0,000 Grad/s (5 Fenster)
+Relatives Wachstum: zu kurz oder Anfangsstreuung unter 0,001 Grad
+Pitch 0-1500 ms (Schaetzung): unter 0,001 Grad | Lambda n/a
+Pitch 500-2000 ms (Schaetzung): unter 0,001 Grad | Lambda n/a
+Pitch 1000-2500 ms (Schaetzung): unter 0,001 Grad | Lambda n/a
+Pitch 1500-3000 ms (Schaetzung): unter 0,001 Grad | Lambda n/a
+Fahrt: abgebrochen | Balance ohne Fahrt Sigma 0,000 Grad | Limit v 0,0 %
+Pitch ab 500 ms Mittel -0,093 | Sigma 0,819 Grad
+Aufloesung ca. 0,39 Hz | Hochband 5 bis <60 Hz
+Pitch 1 bis <5 Hz: 1,00 Hz | Amplitude 0,004 Grad
+Gyro - Signal zu klein fuer Phasenvergleich
+L - Signal zu klein fuer Phasenvergleich
+R - Signal zu klein fuer Phasenvergleich
+Pitch 5 bis <60 Hz: unter 0,001 Grad
+
+Parametersaetze
+Versuch 1: Rueckwaerts 10 mm

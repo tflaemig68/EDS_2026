@@ -69,7 +69,7 @@ enum {
 struct Stepper {	
   i2cParameter_t i2cBus;
   uint8Parameter_t i2cAddress;
-  // V3.34: Aufrufe von 0x86 und fehlende I2C-Bestaetigungen je IC.
+  // Aufrufe von 0x86 und fehlende I2C-Bestaetigungen je IC.
   uint32_t resetCalls, resetFailures;
   uint8Parameter_t icType;  // Aus den Statusantworten ermittelt, nur lesbar
   uint8Parameter_t iRun;

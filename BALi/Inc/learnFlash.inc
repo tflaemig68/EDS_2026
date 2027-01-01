@@ -25,7 +25,7 @@ static void LearnLoad(Balancer_t *b)
     if ((uintptr_t)__learn_start != 0x08060000u ||
         (uintptr_t)__learn_end != 0x08080000u) return;
 
-    // V3.21: KP-Datensaetze unangetastet lassen, nur DistCtrl laden.
+    // KP-Datensaetze unangetastet lassen, nur DistCtrl laden.
     bool gotDistance = false;
     for (unsigned offset = 128u * 1024 / 4; offset; )
     {

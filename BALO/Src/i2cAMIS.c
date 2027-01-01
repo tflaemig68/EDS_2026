@@ -519,7 +519,7 @@ bool StepperSetPos(Stepper_t* stepper, int16_t value)
 	data[2] = 0xFF; 		// third byte is 0xFF
 	data[3] = (uint8_t) (stepper->position.value >> 8); 						// forth byte is the first 8 bits of the data
 	data[4] = (uint8_t) (stepper->position.value & 0b0000000011111111); 		// fifth byte is the last 8 bits of the data
-	// V3.8: fehlgeschlagene Zielbefehle im Diagnoselauf erkennen.
+	// fehlgeschlagene Zielbefehle im Diagnoselauf erkennen.
     return i2cBurstWrite(i2c, Addr, data, 5) == I2C_OK;
 }
 
@@ -684,7 +684,7 @@ bool StepperResetPosition(Stepper_t* stepper)
 	uint8_t Addr = stepper->i2cAddress.value;
 	i2c = stepper->i2cBus.i2c;
 	uint8_t befehl = (uint8_t) 0x86;
-	// V3.34: Direkt am Busaufruf zaehlen, unabhaengig vom Betriebsmodus.
+	// Direkt am Busaufruf zaehlen, unabhaengig vom Betriebsmodus.
 	++stepper->resetCalls;
 	bool ok = i2cBurstWrite(i2c, Addr, &befehl, 1) == I2C_OK;
 	if (!ok) ++stepper->resetFailures;
@@ -844,7 +844,7 @@ bool StepperInitByIC(Stepper_t* stepper, I2C_TypeDef* i2cBus, uint8_t i2cAddress
     stepper->iHoldOn = iHold & 0x0FU;
     stepper->iHold.value = stepper->iHoldOn;
 	stepper->vMin.value = vMin;
-	// V3.44: Vmax im Stillstand waehlen, damit auch die Ruecklesepruefung den IC-Sollwert nutzt.
+	// Vmax im Stillstand waehlen, damit auch die Ruecklesepruefung den IC-Sollwert nutzt.
     stepper->vMax.value = (stepper->icType.value == STEPPER_IC_TMC222) ? vMaxTmc : vMaxAmis;
 	stepper->stepMode.value = stepMode;
 	stepper->rotationDirection.value = rotationDirection;

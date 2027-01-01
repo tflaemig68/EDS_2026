@@ -950,6 +950,22 @@ bool TOF_init(TOFSensor_t* TOFSENS)
 }
 
 
+// Mehrbyte-Zeitregister MSB zuerst. Nur beim Einrichten lesen
+// wir zur Kontrolle zurueck, ohne zusaetzlichen Busverkehr im Regeltakt.
+static bool TOF_write_time(uint8_t reg, uint32_t value, unsigned size)
+{
+    uint8_t bytes[4], check[4];
+    if (size!=2 && size!=4) return false;
+    for (unsigned i=0;i<size;i++) {
+        bytes[i]=(uint8_t)(value>>(8u*(size-1u-i)));
+        if (i2cSendByteToSlaveReg(TOF_i2c,TOF_address_used,reg+i,bytes[i])!=I2C_OK)
+            return false;
+    }
+    if (i2cBurstRegRead(TOF_i2c,TOF_address_used,reg,check,size)!=I2C_OK) return false;
+    for (unsigned i=0;i<size;i++) if (bytes[i]!=check[i]) return false;
+    return true;
+}
+
 /**
  * @function:    TOF_start_continuous
  *
@@ -982,14 +998,13 @@ bool TOF_start_continuous(TOFSensor_t* TOFSENS)
 	I2C_RETURN_CODE_t i2c_return;
 
 	TOF_address_used = TOFSENS->TOF_address_used;
-
-	i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_POWER_MANAGEMENT_GO1_POWER_FORCE, 0x01);
-	i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_INTERNAL_TUNING_2, 0x01);
-	i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSRANGE_START, 0x00);
-	i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_INTERNAL_TUNING_1, TOF_stop_variable);
-	i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSRANGE_START, 0x01);
-	i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_INTERNAL_TUNING_2, 0x00);
-	i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_POWER_MANAGEMENT_GO1_POWER_FORCE, 0x00);
+    if (i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_POWER_MANAGEMENT_GO1_POWER_FORCE, 0x01)!=I2C_OK) return false;
+    if (i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_INTERNAL_TUNING_2, 0x01)!=I2C_OK) return false;
+    if (i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSRANGE_START, 0x00)!=I2C_OK) return false;
+    if (i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_INTERNAL_TUNING_1, TOF_stop_variable)!=I2C_OK) return false;
+    if (i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSRANGE_START, 0x01)!=I2C_OK) return false;
+    if (i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_INTERNAL_TUNING_2, 0x00)!=I2C_OK) return false;
+    if (i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_POWER_MANAGEMENT_GO1_POWER_FORCE, 0x00)!=I2C_OK) return false;
 
 	if (period_ms != 0)
 	{
@@ -1014,27 +1029,15 @@ bool TOF_start_continuous(TOFSensor_t* TOFSENS)
 			period_ms *= osc_calibrate_val;
 		}
 
-		uint8_t bytes[4];
+		// Kalibrierte 40 ms im 32-Bit-Periodenregister.
+        if (!TOF_write_time(TOF_REG_SYSTEM_INTERMEASUREMENT_PERIOD,period_ms,4))
+            return false;
+    }
+    if (i2cSendByteToSlaveReg(TOF_i2c,TOF_address_used,TOF_REG_SYSRANGE_START,
+                              TOFSENS->Ranging_Profile_time ? 0x04 : 0x02)!=I2C_OK)
+        return false;
 
-		bytes[0] = (period_ms >> 24) & 0xFF;
-		bytes[1] = (period_ms >> 16) & 0xFF;
-		bytes[2] = (period_ms >> 8) & 0xFF;
-		bytes[3] = period_ms & 0xFF;
-
-		i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSTEM_INTERMEASUREMENT_PERIOD, bytes[0]);
-		i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSTEM_INTERMEASUREMENT_PERIOD + 1, bytes[1]);
-		i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSTEM_INTERMEASUREMENT_PERIOD + 2, bytes[2]);
-		i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSTEM_INTERMEASUREMENT_PERIOD + 3, bytes[3]);
-
-		i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSRANGE_START, 0x04); // VL53L0X_REG_SYSRANGE_MODE_TIMED
-	}
-	else
-	{
-		// continuous back-to-back mode
-		i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_SYSRANGE_START, 0x02); // VL53L0X_REG_SYSRANGE_MODE_BACKTOBACK
-	}
-
-	TOF_continuous_mode = true;
+    TOF_continuous_mode = true;
 
 	return true;
 }
@@ -1480,7 +1483,7 @@ bool TOF_set_ranging_profile(TOFSensor_t* TOFSENS)
     	if(TOF_set_measurement_timing_budget(TOFSENS, 30000) == true)
     	{
     		TOFSENS->Ranging_Profiles_t = TOF_DEFAULT_MODE_D;
-    		TOFSENS->Ranging_Profile_time = 30;
+            TOFSENS->Ranging_Profile_time = 40; // 30 ms Budget + 10 ms Reserve
     		value = true;
     		break;
     	}
@@ -1628,8 +1631,8 @@ bool TOF_set_vcsel_pulse_period(TOFSensor_t* TOFSENS, vcselPeriodType type, uint
 	SequenceStepTimeouts timeouts;
 
 	// Get the current sequence step enables and timeouts from the sensor
-	TOF_get_sequence_step_enables(TOFSENS, &enables);
-	TOF_get_sequence_step_timeouts(TOFSENS, &enables, &timeouts);
+	if (!TOF_get_sequence_step_enables(TOFSENS, &enables) ||
+        !TOF_get_sequence_step_timeouts(TOFSENS, &enables, &timeouts)) return false;
 
 	// Apply specific settings for the requested VCSEL period
 	if (type == VcselPeriodPreRange)
@@ -1672,7 +1675,7 @@ bool TOF_set_vcsel_pulse_period(TOFSensor_t* TOFSENS, vcselPeriodType type, uint
 		// Update timeouts for pre-range
 		uint16_t new_pre_range_timeout_mclks = timeout_microseconds_to_mclks(timeouts.pre_range_us, period_pclks);
 		new_pre_range_timeout_mclks = encode_timeOut(new_pre_range_timeout_mclks);
-		i2c_return = i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_PRE_RANGE_CONFIG_TIMEOUT_MACROP_HI, new_pre_range_timeout_mclks);
+		if (!TOF_write_time(TOF_REG_PRE_RANGE_CONFIG_TIMEOUT_MACROP_HI,new_pre_range_timeout_mclks,2)) return false;
 
 		// Update MSRC timeout
 		uint16_t new_msrc_timeout_mclks = timeout_microseconds_to_mclks(timeouts.msrc_dss_tcc_us, period_pclks);
@@ -1731,7 +1734,7 @@ bool TOF_set_vcsel_pulse_period(TOFSensor_t* TOFSENS, vcselPeriodType type, uint
 			new_final_range_timeout_mclks += timeouts.pre_range_mclks;
 		}
 		new_final_range_timeout_mclks = encode_timeOut(new_final_range_timeout_mclks);
-		i2c_return = i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_FINAL_RANGE_CONFIG_TIMEOUT_MACROP_HI, new_final_range_timeout_mclks);
+		if (!TOF_write_time(TOF_REG_FINAL_RANGE_CONFIG_TIMEOUT_MACROP_HI,new_final_range_timeout_mclks,2)) return false;
 		if (i2c_return != I2C_OK) {
 			return false;
 		}
@@ -1899,44 +1902,30 @@ bool TOF_get_sequence_step_timeouts(TOFSensor_t* TOFSENS, SequenceStepEnables *e
 	uint8_t data;
 	I2C_RETURN_CODE_t i2c_return;
 
-    timeouts->pre_range_vcsel_period_pclks = TOF_get_vcsel_pulse_period(TOFSENS, VcselPeriodPreRange);
-
-    i2c_return = i2cReadByteFromSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_MSRC_CONFIG_TIMEOUT_MACROP, &data);
-    timeouts->msrc_dss_tcc_mclks = data;
-
-	if (i2c_return != I2C_OK)
-	{
-		return false;
-	}
-    timeouts->msrc_dss_tcc_mclks += 1;
-    timeouts->msrc_dss_tcc_us = timeout_mclks_to_microseconds(timeouts->msrc_dss_tcc_mclks, timeouts->pre_range_vcsel_period_pclks);
-
-    i2c_return = i2cReadByteFromSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_PRE_RANGE_CONFIG_TIMEOUT_MACROP_HI, &data);
-    timeouts->pre_range_mclks = data;
-    if (i2c_return != I2C_OK)
-    	{
-    		return false;
-    	}
-    timeouts->pre_range_mclks = decode_timeout(timeouts->pre_range_mclks);
-    timeouts->pre_range_us = timeout_mclks_to_microseconds(timeouts->pre_range_mclks, timeouts->pre_range_vcsel_period_pclks);
-
-    timeouts->final_range_vcsel_period_pclks = TOF_get_vcsel_pulse_period(TOFSENS, VcselPeriodFinalRange);
-
-
-    i2c_return = i2cReadByteFromSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_FINAL_RANGE_CONFIG_TIMEOUT_MACROP_HI, &data);
-    timeouts->pre_range_mclks = data;
-    if (i2c_return != I2C_OK)
-    	{
-    		return false;
-    	}
-    timeouts->final_range_mclks = decode_timeout(timeouts->final_range_mclks);
-
-    if (enables->pre_range)
-    {
-        timeouts->final_range_mclks -= timeouts->pre_range_mclks;
-    }
-
-    timeouts->final_range_us = timeout_mclks_to_microseconds(timeouts->final_range_mclks, timeouts->final_range_vcsel_period_pclks);
+    // Beide Timeout-Worte vollstaendig lesen. Final enthaelt
+    // bei aktiver Vorphase deren Takte und muss separat dekodiert werden.
+    uint8_t raw[2];
+    uint8_t pre=TOF_get_vcsel_pulse_period(TOFSENS,VcselPeriodPreRange);
+    uint8_t final=TOF_get_vcsel_pulse_period(TOFSENS,VcselPeriodFinalRange);
+    if (!pre || pre>18 || !final || final>14) return false;
+    timeouts->pre_range_vcsel_period_pclks=pre;
+    timeouts->final_range_vcsel_period_pclks=final;
+    i2c_return=i2cReadByteFromSlaveReg(TOF_i2c,TOF_address_used,TOF_REG_MSRC_CONFIG_TIMEOUT_MACROP,&data);
+    if (i2c_return!=I2C_OK) return false;
+    timeouts->msrc_dss_tcc_mclks=data+1u;
+    timeouts->msrc_dss_tcc_us=timeout_mclks_to_microseconds(data+1u,pre);
+    if (i2cBurstRegRead(TOF_i2c,TOF_address_used,TOF_REG_PRE_RANGE_CONFIG_TIMEOUT_MACROP_HI,raw,2)!=I2C_OK)
+        return false;
+    uint16_t before=decode_timeout(((uint16_t)raw[0]<<8)|raw[1]);
+    if (i2cBurstRegRead(TOF_i2c,TOF_address_used,TOF_REG_FINAL_RANGE_CONFIG_TIMEOUT_MACROP_HI,raw,2)!=I2C_OK)
+        return false;
+    uint16_t total=decode_timeout(((uint16_t)raw[0]<<8)|raw[1]);
+    uint16_t offset=enables->pre_range ? before : 0;
+    if (!before || total<=offset) return false;
+    timeouts->pre_range_mclks=before;
+    timeouts->pre_range_us=timeout_mclks_to_microseconds(before,pre);
+    timeouts->final_range_mclks=total-offset;
+    timeouts->final_range_us=timeout_mclks_to_microseconds(total-offset,final);
 
     return true;
 }
@@ -1971,7 +1960,7 @@ bool TOF_set_measurement_timing_budget(TOFSensor_t* TOFSENS, uint32_t budget_us)
 	TOF_address_used = TOFSENS->TOF_address_used;
 	TOF_i2c = TOFSENS->i2c_tof;
 
-	I2C_RETURN_CODE_t i2c_return;
+	if (!budget_us || budget_us>(UINT32_MAX-50000u)/1000u) return false;
 
     SequenceStepEnables enables;
     SequenceStepTimeouts timeouts;
@@ -1987,8 +1976,8 @@ bool TOF_set_measurement_timing_budget(TOFSensor_t* TOFSENS, uint32_t budget_us)
     uint32_t used_budget_us = StartOverhead + EndOverhead;
 
     // Get sequence step enables and timeouts
-    TOF_get_sequence_step_enables(TOFSENS, &enables);
-    TOF_get_sequence_step_timeouts(TOFSENS, &enables, &timeouts);
+    if (!TOF_get_sequence_step_enables(TOFSENS, &enables) ||
+        !TOF_get_sequence_step_timeouts(TOFSENS, &enables, &timeouts)) return false;
 
     if (enables.tcc)
     {
@@ -2013,7 +2002,7 @@ bool TOF_set_measurement_timing_budget(TOFSensor_t* TOFSENS, uint32_t budget_us)
     {
         used_budget_us += FinalRangeOverhead;
 
-        if (used_budget_us > budget_us)
+        if (used_budget_us >= budget_us)
         {
             // Requested timeout too big
             return false;
@@ -2030,18 +2019,11 @@ bool TOF_set_measurement_timing_budget(TOFSensor_t* TOFSENS, uint32_t budget_us)
             final_range_timeout_mclks += timeouts.pre_range_mclks;
         }
 
-        // Write the final range timeout to the register
-
-        final_range_timeout_mclks = encode_timeOut(final_range_timeout_mclks);
-        i2c_return = i2cSendByteToSlaveReg(TOF_i2c, TOF_address_used, TOF_REG_FINAL_RANGE_CONFIG_TIMEOUT_MACROP_HI, final_range_timeout_mclks);
-        if (i2c_return != I2C_OK){
-            		return false;
-            	}
-        // Store the timing budget for internal reuse
-        //uint32_t measurement_timing_budget_us = budget_us;
+        if (!final_range_timeout_mclks || final_range_timeout_mclks>UINT16_MAX) return false;
+        return TOF_write_time(TOF_REG_FINAL_RANGE_CONFIG_TIMEOUT_MACROP_HI,
+                              encode_timeOut(final_range_timeout_mclks),2);
     }
-
-    return true;
+    return false;
 }
 
 
@@ -2184,9 +2166,10 @@ uint16_t decode_timeout(uint16_t reg_val)
     uint8_t lsb = reg_val & 0xFF;         // Extract the least significant byte
 
     // Calculate the timeout as per the formula
-    uint16_t timeout = (lsb << msb) + 1;
-
-    return timeout;
+    // Ungueltige Registerwerte duerfen keinen zu grossen Shift ausloesen.
+    if (msb>=16) return 0;
+    uint32_t timeout=((uint32_t)lsb<<msb)+1u;
+    return timeout<=UINT16_MAX ? (uint16_t)timeout : 0;
 }
 
 
@@ -2221,7 +2204,7 @@ uint32_t timeout_mclks_to_microseconds(uint16_t timeout_period_mclks, uint8_t vc
 
     // Convert the timeout period in MCLKs to microseconds
 
-    return (uint32_t)((timeout_period_mclks * macro_period_ns) + 500) / 1000;
+    return (uint32_t)(((uint64_t)timeout_period_mclks * macro_period_ns + 500) / 1000);
 }
 
 

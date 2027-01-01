@@ -1,0 +1,280 @@
+// TOF mit fixierten Raedern, Pendel weiterhin motorlos.
+static bool LearnCheckDrivers(Balancer_t *b);
+static void SeriesResetGate(Balancer_t *b);
+enum BenchKind { BENCH_NONE, BENCH_TOF, BENCH_PENDULUM };
+static struct {
+    enum BenchKind kind;
+    bool active,armed,sending;
+    unsigned point,n,tx,good;
+    uint32_t start,lastRead,quiet,deadline,phase,lastFresh,resetL,resetR;
+    unsigned fresh;
+    float origin;
+    // Separater Schnappschuss. Nie als vollstaendigen Messpunkt zaehlen.
+    bool motorStarted;
+    int target,actual,peak,left,right,lastPitch,lastAxis,expected;
+    uint32_t stopMs,lastTofMs;
+} benchTest;
+
+static void BenchSend(void)
+{
+    benchTest.active=false;
+    benchTest.sending=true;
+    benchTest.tx=0;
+    benchTest.deadline=measurementMs;
+    SeriesOpen();
+    SeriesLine("BEGIN BALi 34");
+    SeriesLine("%s %s %s %u",SW_Version,LearnMotor(BALA.pStepL->icType.value),
+        benchTest.kind==BENCH_TOF ? "TOF" : "Pendel",benchTest.n);
+    SeriesLine("Ergebnis: %s",logResult);
+    // Format 34: eigener Diagnoseeintrag auch bei n=0 und USB-Wiederholung.
+    if (benchTest.kind==BENCH_TOF)
+        SeriesLine("Ausrichtung %u %lu %d %d %d %d %d %lu %d %d %d",
+            benchTest.motorStarted,(unsigned long)benchTest.stopMs,benchTest.target,
+            benchTest.actual,benchTest.peak,benchTest.left,benchTest.right,
+            (unsigned long)benchTest.lastTofMs,benchTest.lastPitch,benchTest.lastAxis,benchTest.expected);
+    LearnDisplay("USB","USB sendet...       ",96);
+}
+
+// Versand in kleinen Portionen. Niemals warten, bis der DMA-Ring leer ist.
+static void BenchPump(void)
+{
+    unsigned n=benchTest.n;
+    if (measurementMs-benchTest.deadline>15000u) serialTx.error=true;
+    for (unsigned k=0;k<6 && !serialTx.error && benchTest.tx<n;k++) {
+        // Bei 115200 Baud gehen in 7 ms nur rund 80 Byte ueber die Leitung.
+        // Platz fuer eine volle Zeile und END lassen, sonst im naechsten
+        // Task fortsetzen. Erst danach den Probenzaehler erhoehen.
+        unsigned size=sizeof serialTx.buf;
+        if ((serialTx.rd+size-serialTx.wr-1u)%size<96u) break;
+        unsigned i=benchTest.tx++;
+        BenchRow *r=&samples.bench[i];
+        long x=-1;
+        if (r->raw) {
+            LearnTofGeometry g=LearnTof(r->pitch,r->raw);
+            if (g.horizontal>=0) x=lroundf(1000*g.axisMm);
+        }
+        SeriesLine("%lu;%d;%d;%d;%u;%ld",(unsigned long)r->ms,r->raw ? (int)(i/20)*250-1000 : 0,
+                   r->pitch,r->gyro,r->raw,x);
+    }
+    if (!serialTx.error && benchTest.tx==n) {
+        SeriesLine("END BALi %u",n);
+        ++benchTest.tx;
+    }
+    if (!serialTx.error && (benchTest.tx<=n || serialTx.rd!=serialTx.wr ||
+        !(USART2->SR&USART_SR_TC))) return;
+    serialTx.active=false;
+    LearnDmaStop();
+    benchTest.sending=false;
+    learnReplay=true;
+    tftFillScreen(tft_BLACK);
+    LearnMenuOpen();
+    if (serialTx.error || logFailed) tftPrintColor("USB erneut",16,97,tft_RED);
+}
+
+// Bei feststehenden Raedern ist die Chassisdrehung gegensinnig.
+// Dieselbe Berechnung fuer die Wache und die Diagnose am Stopp.
+static float BenchExpected(const Balancer_t *b)
+{
+    return benchTest.origin-(b->curMotL+b->curMotR)*(180.0f/STEPS_PER_REV);
+}
+
+static bool TireCalibrate(void);
+static void BenchFinish(const char *result)
+{
+    if (BALA.tofAlign) {
+        // Auch B1, Busfehler und Zeitgrenzen stoppen vor jeder USB-Ausgabe.
+        benchTest.stopMs=measurementMs-benchTest.start;
+        if (isfinite(BALA.tofRefDeg)) benchTest.target=lroundf(100*BALA.tofRefDeg);
+        benchTest.expected=lroundf(100*BenchExpected(&BALA));
+        benchTest.left=BALA.curMotL;
+        benchTest.right=BALA.curMotR;
+        BalancerReturnToMenu(&BALA);
+        BALA.tofAlign=false;
+        BALA.TaskMode=M_LearnDistCtrl;
+        BalancerConfigurePitch(&BALA);
+        if (!LearnCheckDrivers(&BALA)) result="TOF Treiber";
+    }
+    BALA.learnMechanics=BALA.mechanicsActive=false;
+    if (!strcmp(result,"TOF beendet") && benchTest.n==180 && !TireCalibrate())
+        result="TOF Kalibrierung";
+    snprintf(logResult,sizeof logResult,"%s",result);
+    BenchSend();
+}
+
+static void BenchBegin(Balancer_t *b,enum BenchKind kind)
+{
+    // B1 bleibt bis zum Abschluss ein Abbruch. Drehknopf startet erst,
+    // wenn die Achse fixiert bzw. das Pendel frei aufgehaengt ist.
+    BalancerReturnToMenu(b);
+    b->TaskMode=M_LearnDistCtrl;
+    b->tofAlign=b->mechanicsActive=b->learnMechanics=b->learnDrive=false;
+    b->mechSeries=0;
+    initTestOnly=learnReplay=false;
+    logCount=pairCount=0;
+    memset(&benchTest,0,sizeof benchTest);
+    benchTest.kind=kind;
+    benchTest.active=true;
+    BalancerConfigurePitch(b);
+    b->pIMU->gyroOffset=vehicle->bias;
+    b->pIMU->sampleValid=0;
+    LearnDisplay("Titel",kind==BENCH_TOF ? "TOF Geometrie" : "MPU Pendel",12);
+    LearnDisplay("Sichern",kind==BENCH_TOF ? "Raeder fixieren" : "Frei aufhaengen",28);
+    LearnDisplay("Motor",kind==BENCH_TOF ? "Chassis frei +/-10" : "Motoren aus",44);
+    LearnDisplay("Start","Knopf: Start",60);
+    LearnDisplay("Abbruch","B1: Abbruch",96);
+    (void)getRotaryPushButton();
+}
+
+// Erst die gesamte Startlage ohne Stellbefehl pruefen. Die Raeder
+// muessen mechanisch gegen Rollen gesichert sein, das Chassis bleibt frei.
+static void BenchArmTof(Balancer_t *b, uint32_t ms, float pitch, float rate)
+{
+    if (ms>5000u) { BenchFinish("TOF Startlage"); return; }
+    if (fabsf(pitch)>LEARN_START_LIMIT_DEG || fabsf(rate)>2.0f) {
+        benchTest.quiet=ms;
+        benchTest.fresh=0;
+        return;
+    }
+    if (ms-benchTest.lastRead<49u) return;
+    benchTest.lastRead=ms;
+    if (!TOF_read_distance_task(b->pTOF)) { BenchFinish("TOF I2C"); return; }
+    if (b->pTOF->TOF_measuringage) return;
+    LearnTofGeometry g=LearnTof(lroundf(pitch*100),b->pTOF->distanceFromTOF);
+    if (g.horizontal<0 || fabsf(g.axisMm-TOF_X_MM-LEARN_REF_MM)>LEARN_REF_TOL_MM) {
+        benchTest.fresh=0;
+        return;
+    }
+    if (++benchTest.fresh<3 || ms-benchTest.quiet<500u) return;
+    SeriesResetGate(b);
+    b->mechProfile=0;
+    b->mechKdPct=100;
+    b->learnMechanics=true;
+    if (!initTestPassed || !vehicle->valid || !LearnCheckDrivers(b) ||
+        !BalancerCheckDriveSigns(b,M_LearnDistCtrl)) {
+        BenchFinish("TOF Freigabe"); return;
+    }
+    // Beide ICs werden bei RunInit genullt. Das erste gelesene Rad
+    // niemals mit einem alten Positionswert des anderen Rads vergleichen.
+    b->curMotL=b->curMotR=0;
+    b->mechanicsActive=true;
+    b->mechBase[0]=b->mechBase[1]=0;
+    b->tofRefDeg=-10.0f;
+    benchTest.motorStarted=true;
+    b->tofAlign=true;
+    b->RunInit=b->stepLenable=b->stepRenable=true;
+    benchTest.origin=pitch;
+    benchTest.resetL=b->pStepL->resetCalls;
+    benchTest.resetR=b->pStepR->resetCalls;
+    benchTest.phase=benchTest.lastFresh=benchTest.quiet=ms;
+    systickSetTicktime(&b->StepTaskTick,bala.StepTaskTick);
+}
+
+static void BenchAlignTick(Balancer_t *b)
+{
+    // updatePitch bedient L/R abwechselnd. Kein Distanzregler, kein TFT
+    // und kein weiterer MPU-Zugriff waehrend der motorischen Ausrichtung.
+    bala.updatePitch(b);
+    MPU6050_t *imu=b->pIMU;
+    // Auch den ausloesenden MPU-Wert sichern, bevor der Motorstopp
+    // den Regler zuruecksetzt. Bei MPU-Fehler bleibt der letzte gueltige Wert.
+    if (b->TaskMode==M_LearnDistCtrl && isfinite(imu->pitch)) {
+        benchTest.actual=lroundf(imu->pitch*5729.578f);
+        if (fabsf((float)benchTest.actual)>fabsf((float)benchTest.peak))
+            benchTest.peak=benchTest.actual;
+    }
+    if (b->TaskMode!=M_LearnDistCtrl || b->drivePositionFault || b->motion.fault) {
+        BenchFinish(b->motion.fault ? b->motion.fault : "TOF MPU/Motor");
+        return;
+    }
+    if (b->pStepL->resetCalls-benchTest.resetL!=1u ||
+        b->pStepR->resetCalls-benchTest.resetR!=1u) {
+        BenchFinish("TOF Reset"); return;
+    }
+    uint32_t ms=imu->sampleMs-benchTest.start;
+    float pitch=imu->pitch*57.29578f, rate=imu->gyro[2]-imu->gyroOffset;
+    if (ms>=TOF_ALIGN_TIMEOUT_MS || ms-benchTest.phase>18000u) { BenchFinish("TOF Zeitgrenze"); return; }
+    // Bei fixierten Raedern muss die Chassisneigung pro Schritt um
+    // -360/3200 Grad folgen. IC-Zaehler allein erkennen keinen Schlupf.
+    if (fabsf((float)b->curMotL-b->curMotR)>2) {
+        BenchFinish("TOF L/R"); return;
+    }
+    if (fabsf(BenchExpected(b)-pitch)>1.5f) {
+        BenchFinish("TOF Fixierung"); return;
+    }
+    bool still=fabsf(pitch-b->tofRefDeg)<=TOF_ALIGN_BAND_DEG &&
+               fabsf(b->gyro98)<=0.5f && !b->levelPairPending &&
+               b->curMotL==b->levelTarget && b->curMotR==b->levelTarget &&
+               b->diagL.target==b->levelTarget && b->diagR.target==b->levelTarget;
+    if (!still) {
+        benchTest.good=0;
+        benchTest.quiet=ms;
+    }
+    if (ms>=benchTest.lastFresh && ms-benchTest.lastFresh>200u) { BenchFinish("TOF Signal"); return; }
+    if (ms-benchTest.lastRead<49u) return;
+    benchTest.lastRead=ms;
+    if (!TOF_read_distance_task(b->pTOF)) { BenchFinish("TOF I2C"); return; }
+    uint32_t readMs=measurementMs-benchTest.start;
+    unsigned raw=b->pTOF->distanceFromTOF;
+    int angle=lroundf(100*pitch);
+    if (readMs>=TOF_ALIGN_TIMEOUT_MS) { BenchFinish("TOF Zeitgrenze"); return; }
+    if (readMs<=benchTest.lastFresh || readMs-ms>LEARN_SYNC_MS ||
+        b->pTOF->TOF_measuringage || raw<LEARN_RAW_MIN_MM || raw>FOLLOW_MAX_MM) return;
+    LearnTofGeometry g=LearnTof(angle,raw);
+    if (g.horizontal<0) return;
+    benchTest.lastFresh=readMs;
+    // Der letzte TOF-Wert hat seinen eigenen Zeitpunkt und passenden
+    // Pitch. Keine Kombination mit dem spaeteren Abschaltwinkel.
+    benchTest.lastTofMs=readMs;
+    benchTest.lastPitch=angle;
+    benchTest.lastAxis=lroundf(1000*g.axisMm);
+    // Eine einzelne Gyrospitze verwirft die aktuelle Probe. Nur ein
+    // Lagewechsel oder anhaltende Bewegung verwirft den Messpunkt.
+    if (!still || ms-benchTest.quiet<300u || fabsf(rate)>2.0f) return;
+    if (benchTest.point==9) {
+        // Erst nach ruhiger Rueckkehr auf Null die Tabelle freigeben.
+        BenchFinish("TOF beendet");
+        return;
+    }
+    unsigned i=benchTest.point*20u+benchTest.good;
+    samples.bench[i]=(BenchRow){readMs,raw,angle,lroundf(rate*100)};
+    if (++benchTest.good<20) return;
+    benchTest.n=i+1;
+    benchTest.good=0;
+    benchTest.phase=benchTest.quiet=ms;
+    ++benchTest.point;
+    b->tofRefDeg=benchTest.point==9 ? 0.0f : -10.0f+2.5f*benchTest.point;
+}
+
+static void BenchTick(Balancer_t *b)
+{
+    if (benchTest.sending) { BenchPump(); return; }
+    if (!benchTest.armed) {
+        if (!getRotaryPushButton()) return;
+        if (benchTest.kind==BENCH_TOF && !LEARN_TOF_AUTO) { BenchFinish("TOF deaktiviert"); return; }
+        benchTest.armed=true;
+        LearnDisplay("Start",benchTest.kind==BENCH_TOF ? "Auto -10..+10..0" : "Loslassen 15s",60);
+        benchTest.start=measurementMs;
+        b->pIMU->sampleValid=0;
+        return;
+    }
+    if (b->tofAlign) { BenchAlignTick(b); return; }
+    MPU6050_t *imu=b->pIMU;
+    if (mpuGetPitch(imu)!=I2C_OK || !isfinite(imu->pitch) || !isfinite(imu->gyro[2])) {
+        BenchFinish("MPU Fehler"); return;
+    }
+    uint32_t ms=imu->sampleMs-benchTest.start;
+    float rate=imu->gyro[2]-imu->gyroOffset;
+    if (!isfinite(rate) || fabsf(rate)>300) { BenchFinish("Gyro Grenze"); return; }
+    int pitch=lroundf(imu->pitch*5729.578f),gyro=lroundf(rate*100);
+    if (benchTest.kind==BENCH_PENDULUM) {
+        // Gyro-Nulldurchgaenge bleiben auch bei umgedrehter Aufhaengung
+        // auswertbar. Kein TFT und keine TOF-Abfrage waehrend der Aufnahme.
+        if (benchTest.n>=BENCH_CAPACITY || (benchTest.n && (!imu->sampleDtMs || imu->sampleDtMs>21))) {
+            BenchFinish("MPU Takt"); return;
+        }
+        samples.bench[benchTest.n++]=(BenchRow){ms,0,pitch,gyro};
+        if (ms>=15000u) BenchFinish("Pendel beendet");
+        return;
+    }
+    BenchArmTof(b,ms,imu->pitch*57.29578f,rate);
+}
